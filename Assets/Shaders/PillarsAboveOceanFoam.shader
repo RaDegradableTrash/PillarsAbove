@@ -26,6 +26,7 @@ Shader "PillarsAbove/OceanFoam"
         _NormalStrength ("Interactive Ripple Normal Strength", Range(0, 8)) = 1
         _WaterUvMin ("Water UV World Min", Vector) = (0, 0, 0, 0)
         _WaterUvSize ("Water UV World Size", Vector) = (1, 1, 0, 0)
+        [HideInInspector] _CitySurgeFront ("City Surge Front", Vector) = (0, 1, 0, 0)
         _ShoreSegmentCount ("Shore Segment Count", Float) = 0
         _ShoreCenterRadius ("Shore Center Radius", Vector) = (0, 0, 9, 0)
 
@@ -100,6 +101,7 @@ Shader "PillarsAbove/OceanFoam"
             float _NormalStrength;
             float4 _WaterUvMin;
             float4 _WaterUvSize;
+            float4 _CitySurgeFront;
             float _ShoreSegmentCount;
             float4 _ShoreCenterRadius;
             float4 _ShoreSegments[128];
@@ -322,6 +324,8 @@ Shader "PillarsAbove/OceanFoam"
                 float3 worldNormal;
                 float crestEnergy;
                 float3 worldPosition = OceanPosition(baseWorldPosition, worldNormal, crestEnergy);
+                float surgeDistance = _CitySurgeFront.x - baseWorldPosition.x * _CitySurgeFront.y;
+                worldPosition.y += _CitySurgeFront.z * smoothstep(0.0, 2.2, surgeDistance);
                 float2 texel = _SimulationTex_TexelSize.xy;
                 float2 rippleUv = WaterWorldUv(baseWorldPosition);
                 float ripple = tex2Dlod(_SimulationTex, float4(rippleUv, 0.0, 0.0)).r;

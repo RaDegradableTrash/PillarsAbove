@@ -86,18 +86,22 @@ namespace PillarsAbove
             WaterQuads.AddRange(waterQuads);
             if (waterSurface != null)
             {
+                waterSurface.SetActive(false);
                 PillarGridGenerator.DestroyRuntimeObject(waterSurface);
             }
             if (waterGridLines != null)
             {
+                waterGridLines.SetActive(false);
                 PillarGridGenerator.DestroyRuntimeObject(waterGridLines);
             }
             if (hoverGridLines != null)
             {
+                hoverGridLines.SetActive(false);
                 PillarGridGenerator.DestroyRuntimeObject(hoverGridLines);
             }
             if (waterSprayTrigger != null)
             {
+                waterSprayTrigger.SetActive(false);
                 PillarGridGenerator.DestroyRuntimeObject(waterSprayTrigger);
             }
             PillarGridGenerator.DestroyRuntimeObject(waterMesh);
@@ -170,6 +174,14 @@ namespace PillarsAbove
         private void Update()
         {
             RefreshSimulationTextureBindings();
+        }
+
+        internal void SetCitySurgeFront(float position, float direction, float height)
+        {
+            var front = new Vector4(position, direction, height, 0f);
+            if (waterMaterial != null) waterMaterial.SetVector("_CitySurgeFront", front);
+            if (boundPillarSurfaceMaterial != null && boundPillarSurfaceMaterial.HasProperty("_CitySurgeFront"))
+                boundPillarSurfaceMaterial.SetVector("_CitySurgeFront", front);
         }
 
         public void RefreshHoverGridMaterial()
