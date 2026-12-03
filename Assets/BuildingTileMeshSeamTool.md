@@ -25,8 +25,7 @@ Open **Window > Pillars Above > Building Tile Six-Face Editor**, or press **Open
 
 ## Runtime behavior
 
-- `BuildingWfcGenerator` stitches the completed generated cube grid.
-- `PillarForgeEngine` stitches after each multi-cell room placement pass.
+- `BuildingWfcGenerator` stitches the completed generated cube grid (the V2 tile preview).
 - Facing profiles are resolved after prefab rotation, paired one-to-one by nearest world position, and moved to their shared midpoint.
 - Vertices within **Vertex Bind Radius** of each handle are deformed. Increase the radius only enough to include duplicate vertices at the same modeled point.
 - Normals, tangents, bounds, and `MeshCollider` references are refreshed after deformation.

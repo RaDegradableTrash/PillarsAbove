@@ -42,12 +42,15 @@ namespace PillarsAbove.BuildingTiles
         [SerializeField] private SealCorner canonicalSealCorners;
         [SerializeField, Min(1)] private int weight = 10;
         [SerializeField] private bool allowQuarterTurns = true;
+        [SerializeField] private bool legacy;
+        public bool Legacy => legacy;
         [SerializeField] private BuildingTileSeamSettings meshSeams = new BuildingTileSeamSettings();
 
         public TileLayer Layer => layer;
         public TileFace CanonicalOpenFaces => canonicalOpenFaces;
         public TileFace RootIdentityOpenFacesOverride => rootIdentityOpenFacesOverride;
         public SealCorner CanonicalSealCorners => canonicalSealCorners;
+        public bool AllowQuarterTurns => allowQuarterTurns;
         public int Weight => Mathf.Max(1, weight);
         public int RotationCount => !allowQuarterTurns ? 1 : layer == TileLayer.Cube ? BuildingWfcRules.CubeRotationCount : BuildingWfcRules.SealRotationCount;
         public BuildingTileSeamSettings MeshSeams => meshSeams;
@@ -135,14 +138,14 @@ namespace PillarsAbove.BuildingTiles
         }
 
 #if UNITY_EDITOR
-        public void Configure(TileLayer newLayer, TileFace openFaces, SealCorner sealCorners, int newWeight = 10, TileFace newRootIdentityOpenFacesOverride = TileFace.None)
+        public void Configure(TileLayer newLayer, TileFace openFaces, SealCorner sealCorners, int newWeight = 10, TileFace newRootIdentityOpenFacesOverride = TileFace.None, bool newAllowQuarterTurns = true)
         {
             layer = newLayer;
             canonicalOpenFaces = openFaces;
             rootIdentityOpenFacesOverride = newRootIdentityOpenFacesOverride;
             canonicalSealCorners = sealCorners;
             weight = Mathf.Max(1, newWeight);
-            allowQuarterTurns = true;
+            allowQuarterTurns = newAllowQuarterTurns;
         }
 #endif
     }

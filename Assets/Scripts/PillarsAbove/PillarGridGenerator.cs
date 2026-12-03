@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using PillarsAbove.BuildingTiles;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -27,7 +29,14 @@ namespace PillarsAbove
         [SerializeField, Min(1f)] private float pillarHeightMultiplier = 10f;
         [SerializeField] private float waterHeight = -3f;
         [SerializeField, Min(1)] private int pillarVerticalBands = 36;
+        [SerializeField, Range(0.01f, 2f)] private float pillarVisibilityCameraMoveThreshold = 0.25f;
+        [SerializeField, Range(0.1f, 10f)] private float pillarVisibilityCameraAngleThreshold = 1.5f;
         [SerializeField, Min(1)] private int waterTileRepeat = 11;
+        [SerializeField, Min(0)] private int waterUniformRelaxationIterations = 36;
+        [SerializeField, Range(0f, 1f)] private float waterUniformRelaxationStrength = 0.24f;
+        [SerializeField, Range(0.01f, 0.35f)] private float waterUniformIrregularity = 0.16f;
+        [SerializeField, Range(0.2f, 0.95f)] private float waterUniformMinimumEdgeRatio = 0.58f;
+        [SerializeField, Range(1.1f, 4f)] private float waterUniformMaximumAreaRatio = 2.15f;
         [SerializeField, Min(0)] private int waterEdgeLengthRelaxationIterations = 24;
         [SerializeField, Range(0f, 1f)] private float waterEdgeLengthRelaxationStrength = 0.42f;
         [SerializeField, Min(0)] private int waterAngleRelaxationIterations = 30;
@@ -50,12 +59,15 @@ namespace PillarsAbove
         [SerializeField, Min(0.001f)] private float pillarHighlightGridLineWidth = 0.012f;
         [SerializeField] private Color terrainPlacementColor = new Color(0.42f, 0.39f, 0.34f, 1f);
         [SerializeField] private Color buildingPlacementColor = new Color(0.82f, 0.82f, 0.78f, 1f);
+        [SerializeField] private Color occupiedTileVisualColor = new Color(0.98f, 0.88f, 0.50f, 1f);
         [SerializeField, Min(0.001f)] private float placementSurfaceOffset = 0.025f;
         [SerializeField, Range(0.2f, 2f)] private float placementDepthScale = 1f;
         [SerializeField, Min(0.001f)] private float activeCellLineWidth = 0.055f;
         [SerializeField, Min(0.001f)] private float activeCellSurfaceOffset = 0.09f;
         [SerializeField] private Color activeCellColor = new Color(1f, 0.84f, 0.16f, 1f);
-        [SerializeField, Min(1)] private int activeCellCornerSegments = 5;
+        [SerializeField, Range(1f, 89f)] private float activeCellProjectionMaxAngle = 40f;
+        [SerializeField, Min(0.01f)] private float activeCellProjectionDepth = 100f;
+        [SerializeField, Range(8, 64)] private int activeCellProjectionSamples = 40;
 
         public List<Quad> Quads { get; private set; } = new List<Quad>();
         public List<Quad> PillarQuads { get; private set; } = new List<Quad>();
@@ -69,15 +81,18 @@ namespace PillarsAbove
         private readonly HashSet<int> seamVertexIds = new HashSet<int>();
         private readonly List<Vector2Int> seamEdges = new List<Vector2Int>();
         private readonly List<Vector3> seamOutwardNormals = new List<Vector3>();
+        private readonly List<int> seamEdgePillarQuadIndices = new List<int>();
         private TownscaperGridData gridData;
         private Transform generatedRoot;
         private Material pillarMaterial;
         private Material pillarGridMaterial;
         private Material pillarHighlightGridMaterial;
         private Mesh pillarMesh;
+        private Mesh pillarVisibleMesh;
         private Mesh pillarGridMesh;
         private Mesh pillarHighlightGridMesh;
         private GameObject pillarSurfaceObject;
+        private GameObject pillarBuildingTilesObject;
         private GameObject pillarGridLinesObject;
         private GameObject pillarHighlightGridLinesObject;
         private WaterGridGenerator waterGenerator;
@@ -85,18 +100,56 @@ namespace PillarsAbove
         private float globalHighlightUntil;
         private Bounds cachedBaseWaterTileBounds;
         private bool hasCachedBaseWaterTileBounds;
-        private PlacementMode placementMode = PlacementMode.Terrain;
+        private PlacementMode placementMode = PlacementMode.Building;
+#if UNITY_EDITOR
+        private bool editorTestUseSurfacePlanesForNextBuildingVisual;
+#endif
         private GameObject activeCellOutlineObject;
         private Mesh activeCellOutlineMesh;
         private Material activeCellOutlineMaterial;
+        private string activeCellOutlineCacheKey;
+        private string activeCellOutlineSourceKey;
+        private GeneratedPlacedCellSurface activeCellOutlinePlacedCell;
+        private int activeCellOutlineMeshQuadIndex = -1;
+        private bool activeCellOutlineHasPlacementCell;
+        private int activeCellOutlinePlacementQuadId;
+        private int activeCellOutlinePlacementTileX;
+        private int activeCellOutlinePlacementTileZ;
+        private int activeCellOutlinePlacementBand;
+        private bool activeCellOutlineIsPillar;
+#if UNITY_EDITOR
+        private int editorTestActiveCellOutlineBuildCount;
+#endif
         private Transform placementRoot;
         private Material terrainPlacementMaterial;
         private Material buildingPlacementMaterial;
+        private Material occupiedTileVisualMaterial;
         private readonly Dictionary<string, GameObject> placedCells = new Dictionary<string, GameObject>();
+        private readonly Dictionary<string, GeneratedPlacedCellSurface> placedCellSurfaces = new Dictionary<string, GeneratedPlacedCellSurface>();
+        private readonly Dictionary<Mesh, Vector3[]> meshVertexCache = new Dictionary<Mesh, Vector3[]>();
+        private readonly Vector3[] gridHitCornerBuffer = new Vector3[4];
+        private readonly Vector3[] placedRaycastCornerBuffer = new Vector3[4];
+        private GameObject combinedBuildingVisualObject;
+        private Mesh combinedBuildingVisualMesh;
+        private Coroutine buildingVisualBatchCoroutine;
+        private Coroutine pillarBuildingTilesCoroutine;
+        private readonly Dictionary<string, GameObject> visiblePillarBuildingTileCells = new Dictionary<string, GameObject>();
+        private readonly Dictionary<string, string> visiblePillarBuildingTileCellSignatures = new Dictionary<string, string>();
+        private readonly BuildingTileV2Placement.TileCellContext pillarBuildingTileContext = new BuildingTileV2Placement.TileCellContext();
+        private GameObject combinedPillarBuildingTilesObject;
+        private Mesh combinedPillarBuildingTilesMesh;
+        private readonly HashSet<string> removedPillarBuildingTileCells = new HashSet<string>();
+        private Vector3 lastPillarVisibilityCameraPosition;
+        private Quaternion lastPillarVisibilityCameraRotation;
+        private bool hasPillarVisibilityCameraState;
+        private int pillarBuildingTileCellCount;
+        private int pillarBuildingTileBuildVersion;
+        private bool pillarBuildingTileContextDirty = true;
         private Vector2 leftMouseDownPosition;
         private Vector2 rightMouseDownPosition;
         private bool leftMouseCandidate;
         private bool rightMouseCandidate;
+        private readonly RaycastHit[] gridHitBuffer = new RaycastHit[512];
         private const float ClickDragThresholdPixels = 8f;
         private static readonly int[,] PlacedCellFaceVertexIndices =
         {
@@ -106,6 +159,21 @@ namespace PillarsAbove
             { 12, 13, 14, 15 },
             { 16, 17, 18, 19 },
             { 20, 21, 22, 23 }
+        };
+
+        private struct PillarBuildingTileRequest
+        {
+            public Vector3[] Corners;
+            public string Key;
+        }
+        private static readonly int[][] UnifiedCellFaceCornerIndices =
+        {
+            new[] { 1, 2, 5, 6 },
+            new[] { 0, 3, 4, 7 },
+            new[] { 2, 3, 6, 7 },
+            new[] { 0, 1, 4, 5 },
+            new[] { 4, 5, 6, 7 },
+            new[] { 0, 1, 2, 3 }
         };
 
         private enum PlacementMode
@@ -124,8 +192,10 @@ namespace PillarsAbove
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void BootstrapV2()
         {
-            if (!string.Equals(SceneManager.GetActiveScene().name, "V2", StringComparison.Ordinal) ||
-                FindObjectOfType<PillarGridGenerator>() != null)
+            var scene = SceneManager.GetActiveScene();
+            var isV2Scene = string.Equals(scene.name, "V2", StringComparison.Ordinal) ||
+                scene.path.IndexOf("Temp/__Backupscenes/", StringComparison.Ordinal) >= 0;
+            if (!isV2Scene || FindObjectOfType<PillarGridGenerator>() != null)
             {
                 return;
             }
@@ -148,10 +218,31 @@ namespace PillarsAbove
             DestroyRuntimeObject(activeCellOutlineMaterial);
             DestroyRuntimeObject(terrainPlacementMaterial);
             DestroyRuntimeObject(buildingPlacementMaterial);
+            DestroyRuntimeObject(occupiedTileVisualMaterial);
             DestroyRuntimeObject(pillarMesh);
+            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
+            {
+                DestroyRuntimeObject(pillarVisibleMesh);
+            }
             DestroyRuntimeObject(pillarGridMesh);
             DestroyRuntimeObject(pillarHighlightGridMesh);
             DestroyRuntimeObject(activeCellOutlineMesh);
+            DestroyRuntimeObject(combinedBuildingVisualMesh);
+            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
+            if (pillarBuildingTilesCoroutine != null)
+            {
+                StopCoroutine(pillarBuildingTilesCoroutine);
+                pillarBuildingTilesCoroutine = null;
+            }
+            if (combinedBuildingVisualObject != null)
+            {
+                DestroyRuntimeObject(combinedBuildingVisualObject);
+            }
+            if (combinedPillarBuildingTilesObject != null)
+            {
+                DestroyRuntimeObject(combinedPillarBuildingTilesObject);
+            }
+            meshVertexCache.Clear();
         }
 
         [ContextMenu("Generate Boolean Townscaper Grid")]
@@ -180,6 +271,7 @@ namespace PillarsAbove
                 }
             }
 
+            meshVertexCache.Clear();
             gridData = waterGenerator.GenerateGlobalTownscaperGrid(
                 nodesPerRing,
                 yLevels,
@@ -196,11 +288,13 @@ namespace PillarsAbove
             PartitionAfterRelaxation();
             ExtractSharedBoundaryEdges();
             RelaxAcuteWaterCorners();
+            RelaxWaterQuadUniformity();
             RelaxWaterEdgeLengths();
             RelaxWaterQuadAngles();
             TownscaperGridTopology.RecalculateCentroids(gridData);
             PartitionAfterRelaxation();
             ExtractSharedBoundaryEdges();
+            FitPillarVerticalBandsToSurfaceCells();
             ValidateTopologyAndSeam();
             BuildPillarMesh();
             waterGenerator.GenerateFrom(this, waterQuads);
@@ -218,6 +312,36 @@ namespace PillarsAbove
             var delta = ParameterDeltaFromPillarCenter(parameter);
             var scale = pillarWorldRadius / Mathf.Max(0.0001f, pillarRadius);
             return transform.TransformPoint(new Vector3(delta.x * scale, waterHeight, delta.y * scale));
+        }
+
+        internal int FillWaterShoreSegments(Vector4[] segments, out Vector2 center, out float radius)
+        {
+            center = Vector2.zero;
+            radius = Mathf.Max(0.001f, pillarWorldRadius);
+            if (segments == null || segments.Length == 0 || seamEdges.Count == 0)
+            {
+                return 0;
+            }
+
+            var count = Mathf.Min(segments.Length, seamEdges.Count);
+            var midpointSum = Vector2.zero;
+            var radiusSum = 0f;
+            for (var index = 0; index < count; index++)
+            {
+                var edge = seamEdges[index];
+                var a = MapWaterVertex(Vertices[edge.x]);
+                var b = MapWaterVertex(Vertices[edge.y]);
+                var a2 = new Vector2(a.x, a.z);
+                var b2 = new Vector2(b.x, b.z);
+                segments[index] = new Vector4(a2.x, a2.y, b2.x, b2.y);
+                var midpoint = (a2 + b2) * 0.5f;
+                midpointSum += midpoint;
+                radiusSum += midpoint.magnitude;
+            }
+
+            center = midpointSum / count;
+            radius = Mathf.Max(0.001f, radiusSum / count);
+            return count;
         }
 
         internal Vector3 MapWaterTileVertex(int vertexId, float anchorTheta, int tileX, int tileZ)
@@ -309,6 +433,7 @@ namespace PillarsAbove
             seamVertexIds.Clear();
             seamEdges.Clear();
             seamOutwardNormals.Clear();
+            seamEdgePillarQuadIndices.Clear();
             var edgeFlags = new Dictionary<ulong, int>();
             var edgeVertices = new Dictionary<ulong, Vector2Int>();
             var pillarOwners = new Dictionary<ulong, Quad>();
@@ -320,7 +445,9 @@ namespace PillarsAbove
                 if (pair.Value != 3) continue;
                 var edge = edgeVertices[pair.Key];
                 seamEdges.Add(edge);
-                seamOutwardNormals.Add(CalculateBoundaryOutwardNormal(edge, pillarOwners[pair.Key]));
+                var owner = pillarOwners[pair.Key];
+                seamOutwardNormals.Add(CalculateBoundaryOutwardNormal(edge, owner));
+                seamEdgePillarQuadIndices.Add(Mathf.Max(0, PillarQuads.IndexOf(owner)));
                 seamVertexIds.Add(edge.x);
                 seamVertexIds.Add(edge.y);
             }
@@ -488,6 +615,347 @@ namespace PillarsAbove
                 }
             }
             return penalty;
+        }
+
+        private void RelaxWaterQuadUniformity()
+        {
+            if (waterUniformRelaxationIterations <= 0 || waterQuads.Count == 0 || Vertices.Count == 0)
+            {
+                return;
+            }
+
+            bool[] lockY;
+            var movable = BuildWaterMovableVertexMask(out lockY);
+            var strength = Mathf.Clamp01(waterUniformRelaxationStrength);
+            var irregularity = Mathf.Clamp(waterUniformIrregularity, 0.01f, 0.35f);
+            var targetEdgeLength = CalculateMedianWaterEdgeLength();
+            var medianArea = CalculateMedianWaterArea();
+            if (targetEdgeLength <= 0.000001f)
+            {
+                return;
+            }
+
+            for (var iteration = 0; iteration < waterUniformRelaxationIterations; iteration++)
+            {
+                TownscaperGridTopology.RecalculateCentroids(gridData);
+                var targets = new Vector2[Vertices.Count];
+                var counts = new int[Vertices.Count];
+
+                for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
+                {
+                    var quad = waterQuads[quadIndex];
+                    Vector2[] points;
+                    if (!TryGetQuadParameterPoints(quad, out points))
+                    {
+                        continue;
+                    }
+                    if (!WaterQuadNeedsUniformRelaxation(points, targetEdgeLength, medianArea))
+                    {
+                        continue;
+                    }
+
+                    Vector2[] rectified;
+                    if (!TryGetOrganicRelaxedQuadTargets(points, targetEdgeLength, medianArea, irregularity, quad.Id, out rectified))
+                    {
+                        continue;
+                    }
+
+                    for (var corner = 0; corner < 4; corner++)
+                    {
+                        var vertex = quad.GetVertex(corner);
+                        if (!movable[vertex])
+                        {
+                            continue;
+                        }
+
+                        var current = Vertices[vertex];
+                        targets[vertex] += new Vector2(
+                            current.x + TownscaperGridTopology.ShortestThetaDelta(current.x, rectified[corner].x),
+                            rectified[corner].y);
+                        counts[vertex]++;
+                    }
+                }
+
+                var originalVertices = Vertices.ToArray();
+                var originalPenalty = CalculateWaterUniformityPenalty(targetEdgeLength, medianArea);
+                var accepted = false;
+                var candidateStrength = strength;
+                while (candidateStrength >= 0.015f)
+                {
+                    var changed = false;
+                    for (var vertex = 0; vertex < Vertices.Count; vertex++)
+                    {
+                        if (counts[vertex] == 0)
+                        {
+                            continue;
+                        }
+
+                        var current = originalVertices[vertex];
+                        var target = targets[vertex] / counts[vertex];
+                        var next = new Vector2(
+                            TownscaperGridTopology.WrapTheta(current.x + TownscaperGridTopology.ShortestThetaDelta(current.x, target.x) * candidateStrength),
+                            Mathf.Lerp(current.y, Mathf.Clamp(target.y, yMin, yMax), candidateStrength));
+                        if (lockY[vertex])
+                        {
+                            next.y = current.y;
+                        }
+                        if ((next - current).sqrMagnitude > 0.0000001f)
+                        {
+                            changed = true;
+                        }
+                        Vertices[vertex] = next;
+                    }
+
+                    StitchWaterVerticalBoundary();
+                    TownscaperGridTopology.RecalculateCentroids(gridData);
+                    if (changed && CalculateWaterUniformityPenalty(targetEdgeLength, medianArea) <= originalPenalty + 0.0001f)
+                    {
+                        accepted = true;
+                        break;
+                    }
+
+                    for (var vertex = 0; vertex < Vertices.Count; vertex++)
+                    {
+                        Vertices[vertex] = originalVertices[vertex];
+                    }
+                    TownscaperGridTopology.RecalculateCentroids(gridData);
+                    candidateStrength *= 0.5f;
+                }
+
+                if (!accepted)
+                {
+                    break;
+                }
+            }
+
+            StitchWaterVerticalBoundary();
+            TownscaperGridTopology.RecalculateCentroids(gridData);
+        }
+
+        private float CalculateMedianWaterEdgeLength()
+        {
+            var lengths = new List<float>(waterQuads.Count * 4);
+            for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
+            {
+                Vector2[] points;
+                if (!TryGetQuadParameterPoints(waterQuads[quadIndex], out points))
+                {
+                    continue;
+                }
+
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    var length = Vector2.Distance(points[edge], points[(edge + 1) % 4]);
+                    if (length > 0.000001f)
+                    {
+                        lengths.Add(length);
+                    }
+                }
+            }
+
+            if (lengths.Count == 0)
+            {
+                return 0f;
+            }
+            lengths.Sort();
+            return lengths[lengths.Count / 2];
+        }
+
+        private float CalculateMedianWaterArea()
+        {
+            var areas = new List<float>(waterQuads.Count);
+            for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
+            {
+                Vector2[] points;
+                if (!TryGetQuadParameterPoints(waterQuads[quadIndex], out points))
+                {
+                    continue;
+                }
+
+                var area = Mathf.Abs(SignedPolygonArea(points));
+                if (area > 0.000001f)
+                {
+                    areas.Add(area);
+                }
+            }
+
+            if (areas.Count == 0)
+            {
+                return 0f;
+            }
+            areas.Sort();
+            return areas[areas.Count / 2];
+        }
+
+        private bool WaterQuadNeedsUniformRelaxation(Vector2[] points, float targetEdgeLength, float medianArea)
+        {
+            var shortest = float.MaxValue;
+            var longest = 0f;
+            for (var edge = 0; edge < 4; edge++)
+            {
+                var length = Vector2.Distance(points[edge], points[(edge + 1) % 4]);
+                shortest = Mathf.Min(shortest, length);
+                longest = Mathf.Max(longest, length);
+            }
+            if (longest <= 0.000001f)
+            {
+                return true;
+            }
+
+            var area = Mathf.Abs(SignedPolygonArea(points));
+            var areaRatio = medianArea > 0.000001f
+                ? Mathf.Max(area / medianArea, medianArea / Mathf.Max(0.000001f, area))
+                : 1f;
+            return shortest / longest < waterUniformMinimumEdgeRatio ||
+                   areaRatio > waterUniformMaximumAreaRatio ||
+                   longest > targetEdgeLength * 1.85f ||
+                   shortest < targetEdgeLength * 0.42f;
+        }
+
+        private float CalculateWaterUniformityPenalty(float targetEdgeLength, float medianArea)
+        {
+            var penalty = 0f;
+            for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
+            {
+                Vector2[] points;
+                if (!TryGetQuadParameterPoints(waterQuads[quadIndex], out points))
+                {
+                    penalty += 100000f;
+                    continue;
+                }
+
+                var area = Mathf.Abs(SignedPolygonArea(points));
+                if (area <= 0.000001f)
+                {
+                    penalty += 100000f;
+                    continue;
+                }
+
+                if (!WaterQuadNeedsUniformRelaxation(points, targetEdgeLength, medianArea))
+                {
+                    continue;
+                }
+
+                var shortest = float.MaxValue;
+                var longest = 0f;
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    var length = Vector2.Distance(points[edge], points[(edge + 1) % 4]);
+                    shortest = Mathf.Min(shortest, length);
+                    longest = Mathf.Max(longest, length);
+                }
+                if (longest > 0.000001f)
+                {
+                    var edgeRatioDeficit = Mathf.Max(0f, waterUniformMinimumEdgeRatio - shortest / longest);
+                    penalty += edgeRatioDeficit * edgeRatioDeficit * 4f;
+                }
+
+                if (medianArea > 0.000001f)
+                {
+                    var areaRatio = Mathf.Max(area / medianArea, medianArea / Mathf.Max(0.000001f, area));
+                    var areaExcess = Mathf.Max(0f, areaRatio - waterUniformMaximumAreaRatio);
+                    penalty += areaExcess * areaExcess;
+                }
+            }
+            return penalty;
+        }
+
+        private static bool TryGetOrganicRelaxedQuadTargets(
+            Vector2[] points,
+            float targetEdgeLength,
+            float medianArea,
+            float irregularity,
+            int seed,
+            out Vector2[] targets)
+        {
+            targets = new Vector2[4];
+            var center = (points[0] + points[1] + points[2] + points[3]) * 0.25f;
+            var axisU = (points[1] - points[0]) + (points[2] - points[3]);
+            var axisV = (points[3] - points[0]) + (points[2] - points[1]);
+            if (axisU.sqrMagnitude < 0.000001f) axisU = points[2] - points[0];
+            if (axisV.sqrMagnitude < 0.000001f) axisV = points[3] - points[1];
+            if (axisU.sqrMagnitude < 0.000001f || axisV.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            axisU.Normalize();
+            axisV -= axisU * Vector2.Dot(axisV, axisU);
+            if (axisV.sqrMagnitude < 0.000001f) axisV = new Vector2(-axisU.y, axisU.x);
+            else axisV.Normalize();
+
+            var area = Mathf.Abs(SignedPolygonArea(points));
+            var localLength = Mathf.Sqrt(Mathf.Max(0.000001f, area));
+            var areaLength = medianArea > 0.000001f ? Mathf.Sqrt(medianArea) : targetEdgeLength;
+            var relaxedLength = Mathf.Lerp(localLength, Mathf.Lerp(targetEdgeLength, areaLength, 0.5f), 0.38f);
+            var widthJitter = 1f + StableSignedNoise(seed, 17) * irregularity;
+            var heightJitter = 1f + StableSignedNoise(seed, 41) * irregularity;
+            var skew = StableSignedNoise(seed, 73) * irregularity * 0.7f;
+            var lean = StableSignedNoise(seed, 109) * irregularity * 0.34f;
+            var halfU = axisU * (relaxedLength * widthJitter * 0.5f);
+            var halfV = axisV * (relaxedLength * heightJitter * 0.5f);
+            var skewVector = axisU * (relaxedLength * skew);
+            var leanVector = axisV * (relaxedLength * lean);
+
+            targets[0] = Vector2.Lerp(points[0], center - halfU - halfV - skewVector - leanVector, 0.58f);
+            targets[1] = Vector2.Lerp(points[1], center + halfU - halfV + skewVector - leanVector, 0.58f);
+            targets[2] = Vector2.Lerp(points[2], center + halfU + halfV + skewVector + leanVector, 0.58f);
+            targets[3] = Vector2.Lerp(points[3], center - halfU + halfV - skewVector + leanVector, 0.58f);
+            return true;
+        }
+
+        private static float StableSignedNoise(int seed, int salt)
+        {
+            unchecked
+            {
+                var value = (uint)(seed * 73856093 ^ salt * 19349663);
+                value ^= value >> 13;
+                value *= 1274126177u;
+                value ^= value >> 16;
+                return value / (float)uint.MaxValue * 2f - 1f;
+            }
+        }
+
+        private void FitPillarVerticalBandsToSurfaceCells()
+        {
+            var targetHeight = CalculateMedianPillarSideEdgeLength();
+            if (targetHeight <= 0.0001f)
+            {
+                targetHeight = CalculateMedianWaterEdgeLength() * (pillarWorldRadius / Mathf.Max(0.0001f, pillarRadius));
+            }
+            if (targetHeight <= 0.0001f)
+            {
+                return;
+            }
+
+            var desiredBands = Mathf.RoundToInt(EffectivePillarHeight / targetHeight);
+            pillarVerticalBands = Mathf.Clamp(desiredBands, 1, 128);
+        }
+
+        private float CalculateMedianPillarSideEdgeLength()
+        {
+            if (seamEdges.Count == 0)
+            {
+                return 0f;
+            }
+
+            var lengths = new List<float>(seamEdges.Count);
+            for (var edgeIndex = 0; edgeIndex < seamEdges.Count; edgeIndex++)
+            {
+                var edge = seamEdges[edgeIndex];
+                var length = Vector3.Distance(MapWaterVertex(Vertices[edge.x]), MapWaterVertex(Vertices[edge.y]));
+                if (length > 0.0001f)
+                {
+                    lengths.Add(length);
+                }
+            }
+            if (lengths.Count == 0)
+            {
+                return 0f;
+            }
+
+            lengths.Sort();
+            return lengths[lengths.Count / 2];
         }
 
         private void RelaxAcuteWaterCorners()
@@ -1290,29 +1758,56 @@ namespace PillarsAbove
             EnsureGeneratedRoot();
             var existing = generatedRoot.Find("Covered-Tile Pillar");
             if (existing != null) DestroyRuntimeObject(existing.gameObject);
+            var existingBuildingTiles = generatedRoot.Find("Covered-Tile Pillar BuildingTiles");
+            if (existingBuildingTiles != null) DestroyRuntimeObject(existingBuildingTiles.gameObject);
+            visiblePillarBuildingTileCells.Clear();
+            visiblePillarBuildingTileCellSignatures.Clear();
+            removedPillarBuildingTileCells.Clear();
+            pillarBuildingTileContextDirty = true;
+            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
+            combinedPillarBuildingTilesMesh = null;
+            if (combinedPillarBuildingTilesObject != null)
+            {
+                DestroyRuntimeObject(combinedPillarBuildingTilesObject);
+                combinedPillarBuildingTilesObject = null;
+            }
             var existingLines = generatedRoot.Find("Covered-Tile Pillar Grid Lines");
             if (existingLines != null) DestroyRuntimeObject(existingLines.gameObject);
             var existingHighlightLines = generatedRoot.Find("Covered-Tile Pillar Highlight Grid Lines");
             if (existingHighlightLines != null) DestroyRuntimeObject(existingHighlightLines.gameObject);
+            ClearOrphanedActiveCellOutlines();
             DestroyRuntimeObject(pillarMesh);
+            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
+            {
+                DestroyRuntimeObject(pillarVisibleMesh);
+            }
             DestroyRuntimeObject(pillarGridMesh);
             DestroyRuntimeObject(pillarHighlightGridMesh);
+            pillarVisibleMesh = null;
 
             var surface = new GameObject("Covered-Tile Pillar", typeof(MeshFilter), typeof(MeshRenderer), typeof(MeshCollider), typeof(GeneratedGridClickSurface));
             surface.transform.SetParent(generatedRoot, false);
             pillarSurfaceObject = surface;
             pillarMesh = BuildExtrudedPillarMesh();
-            surface.GetComponent<MeshFilter>().sharedMesh = pillarMesh;
+            var initialVisiblePillarMesh = BuildVisiblePillarCellMesh(Camera.main);
+            pillarVisibleMesh = initialVisiblePillarMesh;
+            surface.GetComponent<MeshFilter>().sharedMesh = pillarVisibleMesh != null ? pillarVisibleMesh : pillarMesh;
             surface.GetComponent<MeshCollider>().sharedMesh = pillarMesh;
             surface.GetComponent<GeneratedGridClickSurface>().Initialize(this, true);
+            hasPillarVisibilityCameraState = false;
             if (pillarMaterial == null)
             {
                 pillarMaterial = CreatePillarMaterial("Generated Pillar Grid", pillarColor);
             }
             var pillarRenderer = surface.GetComponent<MeshRenderer>();
             pillarRenderer.sharedMaterial = pillarMaterial;
-            pillarRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
-            pillarRenderer.receiveShadows = true;
+            pillarRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            pillarRenderer.receiveShadows = false;
+            pillarRenderer.enabled = false;
+
+            pillarBuildingTilesObject = new GameObject("Covered-Tile Pillar BuildingTiles");
+            pillarBuildingTilesObject.transform.SetParent(generatedRoot, false);
+            RequestVisiblePillarBuildingTileRebuild(Camera.main);
 
             var gridLines = new GameObject("Covered-Tile Pillar Grid Lines", typeof(MeshFilter), typeof(MeshRenderer));
             gridLines.transform.SetParent(generatedRoot, false);
@@ -1364,6 +1859,12 @@ namespace PillarsAbove
                 var waterB = MapWaterVertex(Vertices[edge.y]);
                 for (var band = 0; band < pillarVerticalBands; band++)
                 {
+                    var ownerQuadIndex = edgeIndex < seamEdgePillarQuadIndices.Count ? seamEdgePillarQuadIndices[edgeIndex] : -1;
+                    if (removedPillarBuildingTileCells.Contains(BuildPillarSolidCellKey(ownerQuadIndex, band)))
+                    {
+                        continue;
+                    }
+
                     var lower = (float)band / pillarVerticalBands;
                     var upper = (float)(band + 1) / pillarVerticalBands;
                     var lowerHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, lower);
@@ -1382,6 +1883,11 @@ namespace PillarsAbove
 
             for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
             {
+                if (removedPillarBuildingTileCells.Contains(BuildPillarSolidCellKey(quadIndex, pillarVerticalBands - 1)))
+                {
+                    continue;
+                }
+
                 var quad = PillarQuads[quadIndex];
                 WriteSurfaceQuad(
                     meshVertices,
@@ -1424,6 +1930,744 @@ namespace PillarsAbove
             outputTriangles[triangleBase + 3] = vertexBase;
             outputTriangles[triangleBase + 4] = forward ? vertexBase + 2 : vertexBase + 3;
             outputTriangles[triangleBase + 5] = forward ? vertexBase + 3 : vertexBase + 2;
+        }
+
+        private void UpdateVisiblePillarCells()
+        {
+            if (pillarSurfaceObject == null || pillarMesh == null)
+            {
+                return;
+            }
+
+            var camera = Camera.main;
+            if (camera == null)
+            {
+                return;
+            }
+
+            var cameraTransform = camera.transform;
+            if (hasPillarVisibilityCameraState &&
+                Vector3.SqrMagnitude(lastPillarVisibilityCameraPosition - cameraTransform.position) <
+                pillarVisibilityCameraMoveThreshold * pillarVisibilityCameraMoveThreshold &&
+                Quaternion.Angle(lastPillarVisibilityCameraRotation, cameraTransform.rotation) < pillarVisibilityCameraAngleThreshold)
+            {
+                return;
+            }
+
+            lastPillarVisibilityCameraPosition = cameraTransform.position;
+            lastPillarVisibilityCameraRotation = cameraTransform.rotation;
+            hasPillarVisibilityCameraState = true;
+
+            var mesh = BuildVisiblePillarCellMesh(camera);
+            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
+            {
+                DestroyRuntimeObject(pillarVisibleMesh);
+            }
+            pillarVisibleMesh = mesh;
+            var filter = pillarSurfaceObject.GetComponent<MeshFilter>();
+            if (filter != null)
+            {
+                filter.sharedMesh = pillarVisibleMesh != null ? pillarVisibleMesh : pillarMesh;
+            }
+            RequestVisiblePillarBuildingTileRebuild(camera);
+        }
+
+        private Mesh BuildVisiblePillarCellMesh(Camera camera)
+        {
+            if (generatedRoot == null)
+            {
+                return null;
+            }
+
+            var vertices = new List<Vector3>();
+            var triangles = new List<int>();
+            var planes = camera != null ? GeometryUtility.CalculateFrustumPlanes(camera) : null;
+            var cameraPosition = camera != null ? camera.transform.position : Vector3.zero;
+
+            for (var edgeIndex = 0; edgeIndex < seamEdges.Count; edgeIndex++)
+            {
+                var edge = seamEdges[edgeIndex];
+                var waterA = MapWaterVertex(Vertices[edge.x]);
+                var waterB = MapWaterVertex(Vertices[edge.y]);
+                var normal = seamOutwardNormals[edgeIndex].sqrMagnitude > 0.000001f
+                    ? seamOutwardNormals[edgeIndex].normalized
+                    : Vector3.forward;
+                for (var band = 0; band < pillarVerticalBands; band++)
+                {
+                    var ownerQuadIndex = edgeIndex < seamEdgePillarQuadIndices.Count ? seamEdgePillarQuadIndices[edgeIndex] : -1;
+                    var key = BuildPillarSolidCellKey(ownerQuadIndex, band);
+                    if (removedPillarBuildingTileCells.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    var lower = (float)band / pillarVerticalBands;
+                    var upper = (float)(band + 1) / pillarVerticalBands;
+                    var lowerHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, lower);
+                    var upperHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, upper);
+                    var a = waterA + transform.up * (lowerHeight - waterHeight);
+                    var b = waterB + transform.up * (lowerHeight - waterHeight);
+                    var c = waterB + transform.up * (upperHeight - waterHeight);
+                    var d = waterA + transform.up * (upperHeight - waterHeight);
+                    if (!PillarCellVisibleToCamera(planes, cameraPosition, a, b, c, d, normal, true))
+                    {
+                        continue;
+                    }
+
+                    AppendSurfaceQuad(vertices, triangles, a, b, c, d, normal);
+                }
+            }
+
+            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
+            {
+                var key = BuildPillarSolidCellKey(quadIndex, pillarVerticalBands - 1);
+                if (removedPillarBuildingTileCells.Contains(key))
+                {
+                    continue;
+                }
+
+                var quad = PillarQuads[quadIndex];
+                var a = MapPillarTopVertex(Vertices[quad.A]);
+                var b = MapPillarTopVertex(Vertices[quad.B]);
+                var c = MapPillarTopVertex(Vertices[quad.C]);
+                var d = MapPillarTopVertex(Vertices[quad.D]);
+                if (!PillarCellVisibleToCamera(planes, cameraPosition, a, b, c, d, transform.up, false))
+                {
+                    continue;
+                }
+
+                AppendSurfaceQuad(vertices, triangles, a, b, c, d, transform.up);
+            }
+
+            if (vertices.Count == 0)
+            {
+                return null;
+            }
+
+            var mesh = new Mesh
+            {
+                name = "Visible Covered-Tile Pillar Cells",
+                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
+            };
+            mesh.SetVertices(vertices);
+            mesh.SetTriangles(triangles, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        private void RequestVisiblePillarBuildingTileRebuild(Camera camera)
+        {
+            if (pillarBuildingTilesObject == null)
+            {
+                return;
+            }
+
+            InvalidatePillarBuildingTileBatch();
+            var requests = CollectPillarBuildingTileRequests(camera, camera != null);
+            pillarBuildingTileBuildVersion++;
+            if (pillarBuildingTilesCoroutine != null)
+            {
+                StopCoroutine(pillarBuildingTilesCoroutine);
+                pillarBuildingTilesCoroutine = null;
+            }
+            if (Application.isPlaying)
+            {
+                pillarBuildingTilesCoroutine = StartCoroutine(RebuildVisiblePillarBuildingTilesOverFrames(
+                    requests,
+                    pillarBuildingTileBuildVersion));
+            }
+            else
+            {
+                RebuildVisiblePillarBuildingTilesImmediate(requests);
+            }
+        }
+
+        private void RebuildVisiblePillarBuildingTilesImmediate(List<PillarBuildingTileRequest> requests)
+        {
+            if (pillarBuildingTilesObject == null)
+            {
+                return;
+            }
+
+            RebuildPillarBuildingTileContext();
+            var desired = BuildPillarBuildingTileRequestMap(requests);
+            var existingKeys = new List<string>(visiblePillarBuildingTileCells.Keys);
+            for (var index = 0; index < existingKeys.Count; index++)
+            {
+                var key = existingKeys[index];
+                if (desired.ContainsKey(key))
+                {
+                    continue;
+                }
+
+                if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
+                {
+                    DestroyRuntimeObject(cell);
+                }
+                visiblePillarBuildingTileCells.Remove(key);
+                visiblePillarBuildingTileCellSignatures.Remove(key);
+            }
+
+            var material = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
+            for (var index = 0; index < requests.Count; index++)
+            {
+                var request = requests[index];
+                var signature = BuildingTiles.BuildingTileV2Placement.BuildContextualCellSignature(
+                    request.Corners,
+                    request.Key,
+                    pillarBuildingTileContext,
+                    out var hasVisibleTile);
+                if (!hasVisibleTile)
+                {
+                    if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var emptyOldCell) && emptyOldCell != null)
+                    {
+                        DestroyRuntimeObject(emptyOldCell);
+                    }
+                    visiblePillarBuildingTileCells.Remove(request.Key);
+                    visiblePillarBuildingTileCellSignatures.Remove(request.Key);
+                    continue;
+                }
+                if (visiblePillarBuildingTileCells.ContainsKey(request.Key) &&
+                    visiblePillarBuildingTileCellSignatures.TryGetValue(request.Key, out var existingSignature) &&
+                    string.Equals(existingSignature, signature, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var oldCell) && oldCell != null)
+                {
+                    DestroyRuntimeObject(oldCell);
+                }
+                visiblePillarBuildingTileCells.Remove(request.Key);
+                visiblePillarBuildingTileCellSignatures.Remove(request.Key);
+                SpawnPillarBuildingTileCell(request, material);
+                visiblePillarBuildingTileCellSignatures[request.Key] = signature;
+            }
+            pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+            RebuildPillarBuildingTileBatch();
+        }
+
+        private IEnumerator RebuildVisiblePillarBuildingTilesOverFrames(
+            List<PillarBuildingTileRequest> requests,
+            int buildVersion)
+        {
+            if (pillarBuildingTilesObject == null)
+            {
+                yield break;
+            }
+
+            RebuildPillarBuildingTileContext();
+            var desired = BuildPillarBuildingTileRequestMap(requests);
+            var existingKeys = new List<string>(visiblePillarBuildingTileCells.Keys);
+            var removedThisFrame = 0;
+            for (var index = 0; index < existingKeys.Count; index++)
+            {
+                if (buildVersion != pillarBuildingTileBuildVersion || pillarBuildingTilesObject == null)
+                {
+                    yield break;
+                }
+
+                var key = existingKeys[index];
+                if (desired.ContainsKey(key))
+                {
+                    continue;
+                }
+
+                if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
+                {
+                    DestroyRuntimeObject(cell);
+                }
+                visiblePillarBuildingTileCells.Remove(key);
+                visiblePillarBuildingTileCellSignatures.Remove(key);
+                removedThisFrame++;
+                if (removedThisFrame >= 8)
+                {
+                    removedThisFrame = 0;
+                    pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+                    yield return null;
+                }
+            }
+
+            var material = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
+            const int cellsPerFrame = 24;
+            var spawnedThisFrame = 0;
+            for (var index = 0; index < requests.Count; index++)
+            {
+                if (buildVersion != pillarBuildingTileBuildVersion || pillarBuildingTilesObject == null)
+                {
+                    yield break;
+                }
+
+                var request = requests[index];
+                var signature = BuildingTiles.BuildingTileV2Placement.BuildContextualCellSignature(
+                    request.Corners,
+                    request.Key,
+                    pillarBuildingTileContext,
+                    out var hasVisibleTile);
+                if (!hasVisibleTile)
+                {
+                    if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var emptyOldCell) && emptyOldCell != null)
+                    {
+                        DestroyRuntimeObject(emptyOldCell);
+                    }
+                    visiblePillarBuildingTileCells.Remove(request.Key);
+                    visiblePillarBuildingTileCellSignatures.Remove(request.Key);
+                    continue;
+                }
+                if (visiblePillarBuildingTileCells.ContainsKey(request.Key) &&
+                    visiblePillarBuildingTileCellSignatures.TryGetValue(request.Key, out var existingSignature) &&
+                    string.Equals(existingSignature, signature, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var oldCell) && oldCell != null)
+                {
+                    DestroyRuntimeObject(oldCell);
+                }
+                visiblePillarBuildingTileCells.Remove(request.Key);
+                visiblePillarBuildingTileCellSignatures.Remove(request.Key);
+                SpawnPillarBuildingTileCell(request, material);
+                visiblePillarBuildingTileCellSignatures[request.Key] = signature;
+                spawnedThisFrame++;
+                if (spawnedThisFrame >= cellsPerFrame)
+                {
+                    spawnedThisFrame = 0;
+                    pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+                    yield return null;
+                }
+            }
+
+            if (buildVersion == pillarBuildingTileBuildVersion)
+            {
+                pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+                pillarBuildingTilesCoroutine = null;
+                RebuildPillarBuildingTileBatch();
+            }
+        }
+
+        private Dictionary<string, PillarBuildingTileRequest> BuildPillarBuildingTileRequestMap(List<PillarBuildingTileRequest> requests)
+        {
+            var result = new Dictionary<string, PillarBuildingTileRequest>();
+            for (var index = 0; index < requests.Count; index++)
+            {
+                result[requests[index].Key] = requests[index];
+            }
+            return result;
+        }
+
+        private List<PillarBuildingTileRequest> CollectPillarBuildingTileRequests(Camera camera, bool visibleOnly)
+        {
+            var visibleCells = new HashSet<Vector2Int>();
+            var edgeUseCounts = BuildPillarEdgeUseCounts();
+            var planes = camera != null ? GeometryUtility.CalculateFrustumPlanes(camera) : null;
+            var cameraPosition = camera != null ? camera.transform.position : Vector3.zero;
+
+            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
+            {
+                var quad = PillarQuads[quadIndex];
+                for (var band = 0; band < pillarVerticalBands; band++)
+                {
+                    var key = BuildPillarSolidCellKey(quadIndex, band);
+                    if (removedPillarBuildingTileCells.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    var corners = BuildPillarSolidCellCorners(quad, band);
+                    if (visibleOnly && !PillarSolidCellVisibleToCamera(quad, band, corners, edgeUseCounts, planes, cameraPosition))
+                    {
+                        continue;
+                    }
+
+                    visibleCells.Add(new Vector2Int(quadIndex, band));
+                }
+            }
+
+            var requests = new Dictionary<string, PillarBuildingTileRequest>();
+            foreach (var cell in visibleCells)
+            {
+                if (cell.x < 0 || cell.x >= PillarQuads.Count || cell.y < 0 || cell.y >= pillarVerticalBands)
+                {
+                    continue;
+                }
+
+                var key = BuildPillarSolidCellKey(cell.x, cell.y);
+                if (removedPillarBuildingTileCells.Contains(key))
+                {
+                    continue;
+                }
+
+                requests[key] = new PillarBuildingTileRequest
+                {
+                    Corners = BuildPillarSolidCellCorners(PillarQuads[cell.x], cell.y),
+                    Key = key
+                };
+            }
+
+            return new List<PillarBuildingTileRequest>(requests.Values);
+        }
+
+        private void SpawnPillarBuildingTileCell(PillarBuildingTileRequest request, Material material)
+        {
+            if (removedPillarBuildingTileCells.Contains(request.Key))
+            {
+                return;
+            }
+
+            var cell = BuildingTiles.BuildingTileV2Placement.SpawnContextualOctantCell(
+                pillarBuildingTilesObject.transform,
+                request.Corners,
+                material,
+                "Pillar BuildingTile Cell " + pillarBuildingTileCellCount,
+                request.Key,
+                pillarBuildingTileContext);
+            if (cell != null)
+            {
+                visiblePillarBuildingTileCells[request.Key] = cell;
+                pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+            }
+        }
+
+        private void InvalidatePillarBuildingTileBatch()
+        {
+            SetIndividualPillarBuildingTileRenderersEnabled(true);
+            if (combinedPillarBuildingTilesObject != null)
+            {
+                combinedPillarBuildingTilesObject.SetActive(false);
+            }
+        }
+
+        private void RebuildPillarBuildingTileBatch()
+        {
+            if (pillarBuildingTilesObject == null || visiblePillarBuildingTileCells.Count == 0)
+            {
+                DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
+                combinedPillarBuildingTilesMesh = null;
+                if (combinedPillarBuildingTilesObject != null)
+                {
+                    combinedPillarBuildingTilesObject.SetActive(false);
+                }
+                return;
+            }
+
+            var combines = new List<CombineInstance>();
+            foreach (var entry in visiblePillarBuildingTileCells)
+            {
+                var cell = entry.Value;
+                if (cell == null)
+                {
+                    continue;
+                }
+
+                var filters = cell.GetComponentsInChildren<MeshFilter>(true);
+                for (var index = 0; index < filters.Length; index++)
+                {
+                    var filter = filters[index];
+                    var mesh = filter != null ? filter.sharedMesh : null;
+                    if (mesh == null || mesh.vertexCount == 0)
+                    {
+                        continue;
+                    }
+
+                    combines.Add(new CombineInstance
+                    {
+                        mesh = mesh,
+                        transform = pillarBuildingTilesObject.transform.worldToLocalMatrix * filter.transform.localToWorldMatrix
+                    });
+                }
+            }
+
+            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
+            combinedPillarBuildingTilesMesh = null;
+            if (combines.Count == 0)
+            {
+                if (combinedPillarBuildingTilesObject != null)
+                {
+                    combinedPillarBuildingTilesObject.SetActive(false);
+                }
+                return;
+            }
+
+            if (combinedPillarBuildingTilesObject == null)
+            {
+                combinedPillarBuildingTilesObject = new GameObject("Batched Pillar BuildingTiles", typeof(MeshFilter), typeof(MeshRenderer));
+                combinedPillarBuildingTilesObject.transform.SetParent(pillarBuildingTilesObject.transform, false);
+            }
+
+            combinedPillarBuildingTilesMesh = new Mesh
+            {
+                name = "Batched Pillar BuildingTiles",
+                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
+            };
+            combinedPillarBuildingTilesMesh.CombineMeshes(combines.ToArray(), true, true, false);
+            combinedPillarBuildingTilesMesh.RecalculateBounds();
+
+            var meshFilter = combinedPillarBuildingTilesObject.GetComponent<MeshFilter>();
+            meshFilter.sharedMesh = combinedPillarBuildingTilesMesh;
+            var meshRenderer = combinedPillarBuildingTilesObject.GetComponent<MeshRenderer>();
+            meshRenderer.sharedMaterial = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
+            meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            meshRenderer.receiveShadows = false;
+            combinedPillarBuildingTilesObject.SetActive(true);
+            SetIndividualPillarBuildingTileRenderersEnabled(false);
+        }
+
+        private void SetIndividualPillarBuildingTileRenderersEnabled(bool enabled)
+        {
+            foreach (var entry in visiblePillarBuildingTileCells)
+            {
+                var cell = entry.Value;
+                if (cell == null)
+                {
+                    continue;
+                }
+
+                var renderers = cell.GetComponentsInChildren<MeshRenderer>(true);
+                for (var index = 0; index < renderers.Length; index++)
+                {
+                    if (renderers[index] != null)
+                    {
+                        renderers[index].enabled = enabled;
+                    }
+                }
+            }
+        }
+
+        private void RebuildPillarBuildingTileContext()
+        {
+            if (!pillarBuildingTileContextDirty)
+            {
+                return;
+            }
+
+            pillarBuildingTileContext.Clear();
+            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
+            {
+                var quad = PillarQuads[quadIndex];
+                for (var band = 0; band < pillarVerticalBands; band++)
+                {
+                    var key = BuildPillarSolidCellKey(quadIndex, band);
+                    if (removedPillarBuildingTileCells.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    pillarBuildingTileContext.AddCell(key, BuildPillarSolidCellCorners(quad, band));
+                }
+            }
+            pillarBuildingTileContextDirty = false;
+        }
+
+        private Dictionary<ulong, int> BuildPillarEdgeUseCounts()
+        {
+            var counts = new Dictionary<ulong, int>();
+            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
+            {
+                var quad = PillarQuads[quadIndex];
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    var key = EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4));
+                    counts.TryGetValue(key, out var count);
+                    counts[key] = count + 1;
+                }
+            }
+            return counts;
+        }
+
+        private bool PillarSolidCellVisibleToCamera(
+            Quad quad,
+            int band,
+            Vector3[] corners,
+            Dictionary<ulong, int> edgeUseCounts,
+            Plane[] frustumPlanes,
+            Vector3 cameraPosition)
+        {
+            if (corners == null || corners.Length != 8)
+            {
+                return false;
+            }
+
+            if (frustumPlanes != null && !GeometryUtility.TestPlanesAABB(frustumPlanes, CalculateBounds(corners)))
+            {
+                return false;
+            }
+
+            if (band == pillarVerticalBands - 1 &&
+                TryGetCellFaceQuad(corners, 2, out var a, out var b, out var c, out var d) &&
+                PillarCellVisibleToCamera(frustumPlanes, cameraPosition, a, b, c, d, transform.up, true))
+            {
+                return true;
+            }
+
+            for (var edge = 0; edge < 4; edge++)
+            {
+                if (!IsPillarQuadBoundaryEdge(quad, edge, edgeUseCounts))
+                {
+                    continue;
+                }
+
+                var faceIndex = PillarQuadEdgeToCellFaceIndex(edge);
+                if (!TryGetCellFaceQuad(corners, faceIndex, out a, out b, out c, out d))
+                {
+                    continue;
+                }
+
+                var normal = CalculateUnifiedCellFaceNormal(corners, faceIndex);
+                if (PillarCellVisibleToCamera(frustumPlanes, cameraPosition, a, b, c, d, normal, true))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool IsPillarQuadBoundaryEdge(Quad quad, int edge, Dictionary<ulong, int> edgeUseCounts)
+        {
+            if (quad == null || edgeUseCounts == null)
+            {
+                return false;
+            }
+
+            return edgeUseCounts.TryGetValue(EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4)), out var count) && count == 1;
+        }
+
+        private static int PillarQuadEdgeToCellFaceIndex(int edge)
+        {
+            switch (edge)
+            {
+                case 0: return 5; // A-B, -Z
+                case 1: return 0; // B-C, +X
+                case 2: return 4; // C-D, +Z
+                default: return 1; // D-A, -X
+            }
+        }
+
+        private static bool TryGetCellFaceQuad(
+            Vector3[] corners,
+            int faceIndex,
+            out Vector3 a,
+            out Vector3 b,
+            out Vector3 c,
+            out Vector3 d)
+        {
+            a = b = c = d = Vector3.zero;
+            if (corners == null || corners.Length != 8 || faceIndex < 0 || faceIndex >= UnifiedCellFaceCornerIndices.Length)
+            {
+                return false;
+            }
+
+            var indices = UnifiedCellFaceCornerIndices[faceIndex];
+            a = corners[indices[0]];
+            b = corners[indices[1]];
+            c = corners[indices[2]];
+            d = corners[indices[3]];
+            return true;
+        }
+
+        private static Bounds CalculateBounds(Vector3[] corners)
+        {
+            if (corners == null || corners.Length == 0)
+            {
+                return new Bounds(Vector3.zero, Vector3.zero);
+            }
+
+            var bounds = new Bounds(corners[0], Vector3.zero);
+            for (var index = 1; index < corners.Length; index++)
+            {
+                bounds.Encapsulate(corners[index]);
+            }
+            return bounds;
+        }
+
+        private static string BuildPillarSolidCellKey(int quadIndex, int band)
+        {
+            return "pillar-cell:" + quadIndex + ":" + band;
+        }
+
+        private Vector3[] BuildPillarSolidCellCorners(Quad quad, int band)
+        {
+            var lower = (float)band / pillarVerticalBands;
+            var upper = (float)(band + 1) / pillarVerticalBands;
+            var lowerHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, lower);
+            var upperHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, upper);
+
+            var a0 = MapWaterVertex(Vertices[quad.A]) + transform.up * (lowerHeight - waterHeight);
+            var b0 = MapWaterVertex(Vertices[quad.B]) + transform.up * (lowerHeight - waterHeight);
+            var c0 = MapWaterVertex(Vertices[quad.C]) + transform.up * (lowerHeight - waterHeight);
+            var d0 = MapWaterVertex(Vertices[quad.D]) + transform.up * (lowerHeight - waterHeight);
+            var a1 = MapWaterVertex(Vertices[quad.A]) + transform.up * (upperHeight - waterHeight);
+            var b1 = MapWaterVertex(Vertices[quad.B]) + transform.up * (upperHeight - waterHeight);
+            var c1 = MapWaterVertex(Vertices[quad.C]) + transform.up * (upperHeight - waterHeight);
+            var d1 = MapWaterVertex(Vertices[quad.D]) + transform.up * (upperHeight - waterHeight);
+
+            return new[]
+            {
+                a0,
+                b0,
+                b1,
+                a1,
+                d0,
+                c0,
+                c1,
+                d1
+            };
+        }
+
+        private static bool PillarCellVisibleToCamera(
+            Plane[] frustumPlanes,
+            Vector3 cameraPosition,
+            Vector3 a,
+            Vector3 b,
+            Vector3 c,
+            Vector3 d,
+            Vector3 normal,
+            bool cullBackFace)
+        {
+            if (cullBackFace)
+            {
+                var center = (a + b + c + d) * 0.25f;
+                if (Vector3.Dot(normal, cameraPosition - center) <= -0.02f)
+                {
+                    return false;
+                }
+            }
+
+            if (frustumPlanes == null)
+            {
+                return true;
+            }
+
+            var bounds = new Bounds(a, Vector3.zero);
+            bounds.Encapsulate(b);
+            bounds.Encapsulate(c);
+            bounds.Encapsulate(d);
+            return GeometryUtility.TestPlanesAABB(frustumPlanes, bounds);
+        }
+
+        private void AppendSurfaceQuad(
+            List<Vector3> outputVertices,
+            List<int> outputTriangles,
+            Vector3 a,
+            Vector3 b,
+            Vector3 c,
+            Vector3 d,
+            Vector3 desiredNormal)
+        {
+            var vertexBase = outputVertices.Count;
+            outputVertices.Add(generatedRoot.InverseTransformPoint(a));
+            outputVertices.Add(generatedRoot.InverseTransformPoint(b));
+            outputVertices.Add(generatedRoot.InverseTransformPoint(c));
+            outputVertices.Add(generatedRoot.InverseTransformPoint(d));
+            var forward = Vector3.Dot(Vector3.Cross(b - a, d - a), desiredNormal) >= 0f;
+            outputTriangles.Add(vertexBase);
+            outputTriangles.Add(forward ? vertexBase + 1 : vertexBase + 2);
+            outputTriangles.Add(forward ? vertexBase + 2 : vertexBase + 1);
+            outputTriangles.Add(vertexBase);
+            outputTriangles.Add(forward ? vertexBase + 2 : vertexBase + 3);
+            outputTriangles.Add(forward ? vertexBase + 3 : vertexBase + 2);
         }
 
         private void WriteWorldQuad(
@@ -1706,6 +2950,8 @@ namespace PillarsAbove
 
         private void Update()
         {
+            UpdateVisiblePillarCells();
+            HideGeneratedBuildingFillRenderers();
             UpdatePillarHighlightGrid();
             HandlePlacementInput();
         }
@@ -1913,17 +3159,35 @@ namespace PillarsAbove
             }
 
             var ray = camera.ScreenPointToRay(Input.mousePosition);
-            var hits = Physics.RaycastAll(ray, 2000f, ~0, QueryTriggerInteraction.Ignore);
-            if (hits == null || hits.Length == 0)
+            return TryGetGridHitFromRay(ray, out gridHit);
+        }
+
+        private bool TryGetGridHitFromRay(Ray ray, out GridSurfaceHit gridHit)
+        {
+            gridHit = default(GridSurfaceHit);
+            TryRaycastPlacedCells(ray, out var placedGridHit, out var placedDistance);
+            var hitCount = Physics.RaycastNonAlloc(ray, gridHitBuffer, 2000f, ~0, QueryTriggerInteraction.Ignore);
+            var hits = gridHitBuffer;
+            if (hitCount >= gridHitBuffer.Length)
             {
+                hits = Physics.RaycastAll(ray, 2000f, ~0, QueryTriggerInteraction.Ignore);
+                hitCount = hits != null ? hits.Length : 0;
+            }
+            if (hitCount == 0)
+            {
+                if (placedDistance < float.MaxValue)
+                {
+                    gridHit = placedGridHit;
+                    return true;
+                }
                 return false;
             }
 
             var selectedIndex = -1;
             var selectedPlacedSurface = default(GeneratedPlacedCellSurface);
             var selectedGridSurface = default(GeneratedGridClickSurface);
-            var selectedDistance = float.MaxValue;
-            for (var index = 0; index < hits.Length; index++)
+            var selectedDistance = placedDistance;
+            for (var index = 0; index < hitCount; index++)
             {
                 var placedSurfaceCandidate = hits[index].collider.GetComponent<GeneratedPlacedCellSurface>();
                 if (placedSurfaceCandidate != null &&
@@ -1950,19 +3214,34 @@ namespace PillarsAbove
             }
             if (selectedIndex < 0)
             {
+                if (placedDistance < float.MaxValue)
+                {
+                    gridHit = placedGridHit;
+                    return true;
+                }
                 return false;
+            }
+            if (placedDistance < selectedDistance)
+            {
+                gridHit = placedGridHit;
+                return true;
             }
 
             var hit = hits[selectedIndex];
-            var meshFilter = hit.collider.GetComponent<MeshFilter>();
-            var mesh = meshFilter != null ? meshFilter.sharedMesh : null;
+            var meshCollider = hit.collider as MeshCollider;
+            var mesh = meshCollider != null ? meshCollider.sharedMesh : null;
+            if (mesh == null)
+            {
+                var meshFilter = hit.collider.GetComponent<MeshFilter>();
+                mesh = meshFilter != null ? meshFilter.sharedMesh : null;
+            }
             if (mesh == null)
             {
                 return false;
             }
 
-            var meshVertices = mesh.vertices;
-            var corners = new Vector3[4];
+            var meshVertices = GetCachedMeshVertices(mesh);
+            var corners = gridHitCornerBuffer;
             var meshQuadIndex = hit.triangleIndex / 2;
             if (selectedPlacedSurface != null)
             {
@@ -2012,20 +3291,170 @@ namespace PillarsAbove
                 PlacedCell = selectedPlacedSurface,
                 Corners = corners,
                 Normal = normal,
+                PlacementSurfaceNormal = selectedPlacedSurface != null ? selectedPlacedSurface.PrimarySurfaceNormal : normal,
+                Point = hit.point,
                 Key = selectedPlacedSurface != null
-                    ? selectedPlacedSurface.PlacementKey + ":face:" + meshQuadIndex
-                    : hit.collider.GetInstanceID() + ":" + meshQuadIndex
+                    ? selectedPlacedSurface.PlacementKey
+                    : hit.collider.GetEntityId() + ":" + meshQuadIndex
             };
             ResolveUnifiedPlacementCell(ref gridHit);
+            return true;
+        }
+
+        private bool TryRaycastPlacedCells(Ray ray, out GridSurfaceHit gridHit, out float distance)
+        {
+            gridHit = default(GridSurfaceHit);
+            distance = float.MaxValue;
+            var found = false;
+            foreach (var entry in placedCellSurfaces)
+            {
+                var surface = entry.Value;
+                var cellCorners = surface != null ? surface.WorldCorners : null;
+                if (surface == null || surface.Generator != this || cellCorners == null || cellCorners.Length != 8)
+                {
+                    continue;
+                }
+                if (!surface.WorldBounds.IntersectRay(ray, out var boundsDistance) || boundsDistance >= distance)
+                {
+                    continue;
+                }
+
+                for (var face = 0; face < PlacedCellFaceVertexIndices.GetLength(0); face++)
+                {
+                    var cornerIndices = UnifiedCellFaceCornerIndices[face];
+                    var a = cellCorners[cornerIndices[0]];
+                    var b = cellCorners[cornerIndices[1]];
+                    var c = cellCorners[cornerIndices[2]];
+                    var d = cellCorners[cornerIndices[3]];
+                    if (!TryRaycastQuad(ray, a, b, c, d, out var faceDistance, out var point) || faceDistance >= distance)
+                    {
+                        continue;
+                    }
+
+                    var corners = placedRaycastCornerBuffer;
+                    corners[0] = a;
+                    corners[1] = b;
+                    corners[2] = c;
+                    corners[3] = d;
+                    var normal = Vector3.Cross(b - a, c - a);
+                    if (normal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+
+                    normal.Normalize();
+                    if (Vector3.Dot(normal, -ray.direction) < 0f)
+                    {
+                        normal = -normal;
+                        Array.Reverse(corners);
+                    }
+
+                    distance = faceDistance;
+                    gridHit = new GridSurfaceHit
+                    {
+                        Collider = null,
+                        MeshQuadIndex = face,
+                        IsPillar = false,
+                        PlacedCell = surface,
+                        Corners = corners,
+                        Normal = normal,
+                        PlacementSurfaceNormal = surface.PrimarySurfaceNormal,
+                        Point = point,
+                        Key = surface.PlacementKey
+                    };
+                    ResolveUnifiedPlacementCell(ref gridHit);
+                    found = true;
+                }
+            }
+
+            return found;
+        }
+
+        private Vector3[] GetCachedMeshVertices(Mesh mesh)
+        {
+            if (mesh == null)
+            {
+                return Array.Empty<Vector3>();
+            }
+
+            if (!meshVertexCache.TryGetValue(mesh, out var vertices) || vertices == null || vertices.Length != mesh.vertexCount)
+            {
+                vertices = mesh.vertices;
+                meshVertexCache[mesh] = vertices;
+            }
+
+            return vertices;
+        }
+
+        private static bool TryRaycastQuad(Ray ray, Vector3 a, Vector3 b, Vector3 c, Vector3 d, out float distance, out Vector3 point)
+        {
+            if (TryRaycastTriangle(ray, a, b, c, out distance, out point))
+            {
+                return true;
+            }
+            return TryRaycastTriangle(ray, a, c, d, out distance, out point);
+        }
+
+        private static bool TryRaycastTriangle(Ray ray, Vector3 a, Vector3 b, Vector3 c, out float distance, out Vector3 point)
+        {
+            distance = 0f;
+            point = Vector3.zero;
+            var edge1 = b - a;
+            var edge2 = c - a;
+            var p = Vector3.Cross(ray.direction, edge2);
+            var det = Vector3.Dot(edge1, p);
+            if (Mathf.Abs(det) < 0.000001f)
+            {
+                return false;
+            }
+
+            var invDet = 1f / det;
+            var t = ray.origin - a;
+            var u = Vector3.Dot(t, p) * invDet;
+            if (u < 0f || u > 1f)
+            {
+                return false;
+            }
+
+            var q = Vector3.Cross(t, edge1);
+            var v = Vector3.Dot(ray.direction, q) * invDet;
+            if (v < 0f || u + v > 1f)
+            {
+                return false;
+            }
+
+            distance = Vector3.Dot(edge2, q) * invDet;
+            if (distance < 0f)
+            {
+                return false;
+            }
+
+            point = ray.origin + ray.direction * distance;
             return true;
         }
 
         private void ShowActiveCellOutline(GridSurfaceHit hit)
         {
             EnsureGeneratedRoot();
+            if (ActiveCellOutlineMatches(hit))
+            {
+                if (activeCellOutlineMesh == null && activeCellOutlineObject == null)
+                {
+                    return;
+                }
+                if (activeCellOutlineObject != null && activeCellOutlineObject.activeSelf && activeCellOutlineMesh != null)
+                {
+                    return;
+                }
+            }
+
             if (activeCellOutlineObject == null)
             {
-                activeCellOutlineObject = new GameObject("Active Grid Cell Rounded Outline", typeof(MeshFilter), typeof(MeshRenderer));
+                ClearOrphanedActiveCellOutlines();
+            }
+            if (activeCellOutlineObject == null)
+            {
+                activeCellOutlineObject = new GameObject("Active Grid Cell Projected Outline", typeof(MeshFilter), typeof(MeshRenderer));
                 activeCellOutlineObject.transform.SetParent(generatedRoot, false);
             }
 
@@ -2034,118 +3463,2192 @@ namespace PillarsAbove
                 activeCellOutlineMaterial = CreateOverlayLineMaterial("Active Grid Cell Outline", activeCellColor);
             }
 
+            var meshFilter = activeCellOutlineObject.GetComponent<MeshFilter>();
+            meshFilter.sharedMesh = null;
+            activeCellOutlineObject.SetActive(false);
             DestroyRuntimeObject(activeCellOutlineMesh);
-            activeCellOutlineMesh = BuildRoundedCellOutlineMesh(
-                hit.Corners,
-                hit.Normal,
-                activeCellLineWidth,
-                activeCellSurfaceOffset,
-                activeCellCornerSegments);
-            activeCellOutlineObject.GetComponent<MeshFilter>().sharedMesh = activeCellOutlineMesh;
+            activeCellOutlineMesh = null;
+            CountActiveCellOutlineBuildForEditor();
+            activeCellOutlineMesh = BuildProjectedActiveCellOutlineMesh(hit);
+            if (activeCellOutlineMesh == null || activeCellOutlineMesh.vertexCount == 0)
+            {
+                DestroyActiveCellOutlineVisual();
+                StoreActiveCellOutlineCache(hit);
+                return;
+            }
+
+            StoreActiveCellOutlineCache(hit);
+            meshFilter.sharedMesh = activeCellOutlineMesh;
             activeCellOutlineObject.GetComponent<MeshRenderer>().sharedMaterial = activeCellOutlineMaterial;
             activeCellOutlineObject.SetActive(true);
         }
 
         private void HideActiveCellOutline()
         {
+            DestroyActiveCellOutlineObject();
+        }
+
+        private void DestroyActiveCellOutlineObject()
+        {
+            DestroyActiveCellOutlineVisual();
+            ClearActiveCellOutlineCache();
+            ClearOrphanedActiveCellOutlines();
+        }
+
+        private void DestroyActiveCellOutlineVisual()
+        {
             if (activeCellOutlineObject != null)
             {
-                activeCellOutlineObject.SetActive(false);
+                var meshFilter = activeCellOutlineObject.GetComponent<MeshFilter>();
+                if (meshFilter != null)
+                {
+                    meshFilter.sharedMesh = null;
+                }
+                DestroyRuntimeObject(activeCellOutlineObject);
+                activeCellOutlineObject = null;
             }
+            DestroyRuntimeObject(activeCellOutlineMesh);
+            activeCellOutlineMesh = null;
+            ClearOrphanedActiveCellOutlines();
         }
 
-        private Mesh BuildRoundedCellOutlineMesh(
-            Vector3[] corners,
-            Vector3 normal,
-            float lineWidth,
-            float surfaceOffset,
-            int cornerSegments)
+        [System.Diagnostics.Conditional("UNITY_EDITOR")]
+        private void CountActiveCellOutlineBuildForEditor()
         {
-            var outline = new List<Vector3>();
-            var segments = Mathf.Max(1, cornerSegments);
-            for (var cornerIndex = 0; cornerIndex < 4; cornerIndex++)
-            {
-                var previous = corners[(cornerIndex + 3) % 4];
-                var current = corners[cornerIndex];
-                var next = corners[(cornerIndex + 1) % 4];
-                var previousLength = Vector3.Distance(current, previous);
-                var nextLength = Vector3.Distance(current, next);
-                var radius = Mathf.Min(previousLength, nextLength) * 0.22f;
-                var start = current + (previous - current).normalized * radius;
-                var end = current + (next - current).normalized * radius;
-                if (outline.Count == 0)
-                {
-                    outline.Add(start);
-                }
-                else
-                {
-                    outline.Add(start);
-                }
-                for (var step = 1; step <= segments; step++)
-                {
-                    var t = (float)step / segments;
-                    outline.Add(QuadraticBezier(start, current, end, t));
-                }
-            }
-
-            return BuildPolylineMesh(outline, true, normal, lineWidth, surfaceOffset, "Rounded Active Cell Outline");
+#if UNITY_EDITOR
+            editorTestActiveCellOutlineBuildCount++;
+#endif
         }
 
-        private Mesh BuildPolylineMesh(
-            List<Vector3> points,
-            bool closed,
-            Vector3 normal,
-            float lineWidth,
-            float surfaceOffset,
-            string meshName)
+        private bool ActiveCellOutlineMatches(GridSurfaceHit hit)
         {
-            var segmentCount = closed ? points.Count : Mathf.Max(0, points.Count - 1);
-            var mesh = new Mesh { name = meshName };
-            var vertices = new Vector3[segmentCount * 4];
-            var triangles = new int[segmentCount * 6];
-            var halfWidth = Mathf.Max(0.0005f, lineWidth * 0.5f);
-            var output = 0;
-            for (var index = 0; index < segmentCount; index++)
+            return activeCellOutlineCacheKey != null &&
+                   activeCellOutlinePlacedCell == hit.PlacedCell &&
+                   string.Equals(activeCellOutlineSourceKey, hit.Key, StringComparison.Ordinal) &&
+                   activeCellOutlineMeshQuadIndex == hit.MeshQuadIndex &&
+                   activeCellOutlineHasPlacementCell == hit.HasPlacementCell &&
+                   activeCellOutlinePlacementQuadId == hit.PlacementQuadId &&
+                   activeCellOutlinePlacementTileX == hit.PlacementTileX &&
+                   activeCellOutlinePlacementTileZ == hit.PlacementTileZ &&
+                   activeCellOutlinePlacementBand == hit.PlacementBand &&
+                   activeCellOutlineIsPillar == hit.IsPillar;
+        }
+
+        private void StoreActiveCellOutlineCache(GridSurfaceHit hit)
+        {
+            activeCellOutlineCacheKey = "cached";
+            activeCellOutlineSourceKey = hit.Key;
+            activeCellOutlinePlacedCell = hit.PlacedCell;
+            activeCellOutlineMeshQuadIndex = hit.MeshQuadIndex;
+            activeCellOutlineHasPlacementCell = hit.HasPlacementCell;
+            activeCellOutlinePlacementQuadId = hit.PlacementQuadId;
+            activeCellOutlinePlacementTileX = hit.PlacementTileX;
+            activeCellOutlinePlacementTileZ = hit.PlacementTileZ;
+            activeCellOutlinePlacementBand = hit.PlacementBand;
+            activeCellOutlineIsPillar = hit.IsPillar;
+        }
+
+        private void ClearActiveCellOutlineCache()
+        {
+            activeCellOutlineCacheKey = null;
+            activeCellOutlineSourceKey = null;
+            activeCellOutlinePlacedCell = null;
+            activeCellOutlineMeshQuadIndex = -1;
+            activeCellOutlineHasPlacementCell = false;
+            activeCellOutlinePlacementQuadId = 0;
+            activeCellOutlinePlacementTileX = 0;
+            activeCellOutlinePlacementTileZ = 0;
+            activeCellOutlinePlacementBand = 0;
+            activeCellOutlineIsPillar = false;
+        }
+
+        private void ClearOrphanedActiveCellOutlines()
+        {
+            if (generatedRoot == null)
             {
-                var start = points[index];
-                var end = points[(index + 1) % points.Count];
-                var segment = end - start;
-                if (segment.sqrMagnitude < 0.000001f)
+                return;
+            }
+
+            ClearOrphanedActiveCellOutline("Active Grid Cell Rounded Outline");
+            ClearOrphanedActiveCellOutline("Active Grid Cell Projected Outline");
+        }
+
+        private void ClearOrphanedActiveCellOutline(string objectName)
+        {
+            for (var childIndex = generatedRoot.childCount - 1; childIndex >= 0; childIndex--)
+            {
+                var child = generatedRoot.GetChild(childIndex);
+                if (child == null || child.gameObject == activeCellOutlineObject || !string.Equals(child.name, objectName, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                var side = Vector3.Cross(normal, segment.normalized).normalized * halfWidth;
-                start += normal * surfaceOffset;
-                end += normal * surfaceOffset;
-                var vertexBase = output * 4;
-                vertices[vertexBase] = generatedRoot.InverseTransformPoint(start - side);
-                vertices[vertexBase + 1] = generatedRoot.InverseTransformPoint(start + side);
-                vertices[vertexBase + 2] = generatedRoot.InverseTransformPoint(end + side);
-                vertices[vertexBase + 3] = generatedRoot.InverseTransformPoint(end - side);
-                var triangleBase = output * 6;
-                triangles[triangleBase] = vertexBase;
-                triangles[triangleBase + 1] = vertexBase + 1;
-                triangles[triangleBase + 2] = vertexBase + 2;
-                triangles[triangleBase + 3] = vertexBase;
-                triangles[triangleBase + 4] = vertexBase + 2;
-                triangles[triangleBase + 5] = vertexBase + 3;
-                output++;
+                var meshFilter = child.GetComponent<MeshFilter>();
+                if (meshFilter != null)
+                {
+                    DestroyRuntimeObject(meshFilter.sharedMesh);
+                }
+                DestroyRuntimeObject(child.gameObject);
             }
-
-            Array.Resize(ref vertices, output * 4);
-            Array.Resize(ref triangles, output * 6);
-            mesh.vertices = vertices;
-            mesh.triangles = triangles;
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
         }
 
-        private static Vector3 QuadraticBezier(Vector3 a, Vector3 b, Vector3 c, float t)
+        private Mesh BuildProjectedActiveCellOutlineMesh(GridSurfaceHit hit)
         {
-            var oneMinusT = 1f - t;
-            return oneMinusT * oneMinusT * a + 2f * oneMinusT * t * b + t * t * c;
+            var projectedStarts = new List<Vector3>();
+            var projectedEnds = new List<Vector3>();
+            var projectedNormals = new List<Vector3>();
+            if (TryBuildPlacementPreviewSegments(hit, projectedStarts, projectedEnds, projectedNormals))
+            {
+                return BuildWorldLineMesh(
+                    projectedStarts,
+                    projectedEnds,
+                    projectedNormals,
+                    activeCellLineWidth,
+                    activeCellSurfaceOffset,
+                    "Placement Preview Active Cell Outline");
+            }
+
+            return null;
+        }
+
+        private static bool TryBuildPlacementPreviewSegments(
+            GridSurfaceHit hit,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            if (hit.Corners == null || hit.Corners.Length < 4)
+            {
+                return false;
+            }
+
+            var normal = hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : Vector3.up;
+            for (var index = 0; index < 4; index++)
+            {
+                starts.Add(hit.Corners[index]);
+                ends.Add(hit.Corners[(index + 1) % 4]);
+                normals.Add(normal);
+            }
+
+            return true;
+        }
+
+        private bool TryBuildProjectedActiveCellSegments(
+            GridSurfaceHit hit,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            if ((hit.Collider == null && hit.PlacedCell == null) || hit.Corners == null || hit.Corners.Length < 4)
+            {
+                return false;
+            }
+
+            var origin = hit.Corners[0];
+            var normal = hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : transform.up;
+            var axisU = hit.Corners[1] - hit.Corners[0];
+            if (axisU.sqrMagnitude < 0.000001f)
+            {
+                axisU = Vector3.Cross(normal, transform.up);
+            }
+            if (axisU.sqrMagnitude < 0.000001f)
+            {
+                axisU = transform.right;
+            }
+            axisU.Normalize();
+            var axisV = Vector3.Cross(normal, axisU).normalized;
+            if (axisV.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            var candidates = GatherProjectionMeshCandidates(hit);
+            var minimumNormalDot = Mathf.Cos(activeCellProjectionMaxAngle * Mathf.Deg2Rad);
+            var maximumDepth = Mathf.Max(0.01f, activeCellProjectionDepth);
+            var minimumDepth = CalculateHoverProjectionMinimumDepth(hit, origin, normal);
+            var clippingPolygon = BuildHoverProjectionPolygon(hit, candidates, origin, normal, axisU, axisV);
+
+            var boundsMin = clippingPolygon[0];
+            var boundsMax = clippingPolygon[0];
+            for (var index = 1; index < clippingPolygon.Count; index++)
+            {
+                boundsMin = Vector2.Min(boundsMin, clippingPolygon[index]);
+                boundsMax = Vector2.Max(boundsMax, clippingPolygon[index]);
+            }
+
+            var cellSize = new Vector2(
+                (boundsMax.x - boundsMin.x) / Mathf.Max(1, Mathf.Clamp(activeCellProjectionSamples, 8, 64) - 1),
+                (boundsMax.y - boundsMin.y) / Mathf.Max(1, Mathf.Clamp(activeCellProjectionSamples, 8, 64) - 1));
+
+            if (candidates.Count == 0 || cellSize.x <= 0.000001f || cellSize.y <= 0.000001f)
+            {
+                return false;
+            }
+
+            if (hit.PlacedCell != null &&
+                TryBuildProjectedSurfaceSampledRegionSegments(
+                    candidates,
+                    origin,
+                    normal,
+                    axisU,
+                    axisV,
+                    clippingPolygon,
+                    boundsMin,
+                    boundsMax,
+                    minimumNormalDot,
+                    minimumDepth,
+                    maximumDepth,
+                    Mathf.Clamp(activeCellProjectionSamples, 8, 64),
+                    starts,
+                    ends,
+                    normals) &&
+                starts.Count == normals.Count)
+            {
+                return true;
+            }
+
+            BuildProjectedSurfaceOutlineFromClippedTriangles(
+                candidates,
+                origin,
+                normal,
+                axisU,
+                axisV,
+                clippingPolygon,
+                minimumNormalDot,
+                minimumDepth,
+                maximumDepth,
+                starts,
+                ends,
+                normals);
+            if (starts.Count == 0)
+            {
+                starts.Clear();
+                ends.Clear();
+                normals.Clear();
+                AddProjectedSurfaceCreaseFallback(
+                    candidates,
+                    origin,
+                    normal,
+                    axisU,
+                    axisV,
+                    clippingPolygon,
+                    minimumNormalDot,
+                    minimumDepth,
+                    maximumDepth,
+                    starts,
+                    ends,
+                    normals);
+                if (starts.Count > 0)
+                {
+                    return starts.Count == normals.Count;
+                }
+
+                starts.Clear();
+                ends.Clear();
+                normals.Clear();
+                return false;
+            }
+
+            return starts.Count > 0 && starts.Count == normals.Count;
+        }
+
+        private static List<Vector2> BuildHoverProjectionPolygon(
+            GridSurfaceHit hit,
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 normal,
+            Vector3 axisU,
+            Vector3 axisV)
+        {
+            if (hit.PlacedCell != null && candidates.Count > 0)
+            {
+                var projected = new List<Vector2>();
+                for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+                {
+                    var filter = candidates[filterIndex];
+                    var mesh = filter != null ? filter.sharedMesh : null;
+                    if (mesh == null)
+                    {
+                        continue;
+                    }
+
+                    var vertices = mesh.vertices;
+                    for (var vertexIndex = 0; vertexIndex < vertices.Length; vertexIndex++)
+                    {
+                        var world = filter.transform.TransformPoint(vertices[vertexIndex]);
+                        if (Vector3.Dot(origin - world, normal) < -0.01f)
+                        {
+                            continue;
+                        }
+
+                        AddUniqueProjectedPoint(projected, ProjectToHoverPlane(world, origin, axisU, axisV), 0.01f);
+                    }
+                }
+
+                var hull = BuildConvexHull(projected);
+                if (hull.Count >= 3)
+                {
+                    if (SignedPolygonArea(hull) < 0f)
+                    {
+                        hull.Reverse();
+                    }
+                    return hull;
+                }
+            }
+
+            var clippingPolygon = new List<Vector2>(4);
+            for (var index = 0; index < 4; index++)
+            {
+                clippingPolygon.Add(ProjectToHoverPlane(hit.Corners[index], origin, axisU, axisV));
+            }
+            if (SignedPolygonArea(clippingPolygon) < 0f)
+            {
+                clippingPolygon.Reverse();
+            }
+
+            return clippingPolygon;
+        }
+
+        private static bool TryBuildConnectedProjectedSurfaceSegments(
+            List<MeshFilter> candidates,
+            Vector3 hoverPoint,
+            Vector3 hoverNormal,
+            Vector3 origin,
+            Vector3 axisU,
+            Vector3 axisV,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var rayOrigin = hoverPoint + hoverNormal * 0.02f;
+            var rayDirection = -hoverNormal;
+            var seedFilterIndex = -1;
+            var seedTriangle = -1;
+            var nearest = float.MaxValue;
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                var filter = candidates[filterIndex];
+                var mesh = filter != null ? filter.sharedMesh : null;
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var vertices = mesh.vertices;
+                var triangles = mesh.triangles;
+                for (var triangleIndex = 0; triangleIndex + 2 < triangles.Length; triangleIndex += 3)
+                {
+                    var a = filter.transform.TransformPoint(vertices[triangles[triangleIndex]]);
+                    var b = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 1]]);
+                    var c = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 2]]);
+                    var triangleNormal = Vector3.Cross(b - a, c - a);
+                    if (triangleNormal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    if (!TryOrientProjectedNormal(triangleNormal.normalized, hoverNormal, minimumNormalDot, out triangleNormal))
+                    {
+                        continue;
+                    }
+
+                    float distance;
+                    if (!RayTriangle(rayOrigin, rayDirection, a, b, c, out distance) ||
+                        distance <= minimumDepth ||
+                        distance > maximumDepth ||
+                        distance >= nearest)
+                    {
+                        continue;
+                    }
+
+                    nearest = distance;
+                    seedFilterIndex = filterIndex;
+                    seedTriangle = triangleIndex / 3;
+                }
+            }
+
+            if (seedFilterIndex < 0 || seedTriangle < 0)
+            {
+                return false;
+            }
+
+            BuildConnectedSurfaceSegmentsForFilter(
+                candidates[seedFilterIndex],
+                seedTriangle,
+                hoverNormal,
+                origin,
+                axisU,
+                axisV,
+                minimumNormalDot,
+                starts,
+                ends,
+                normals);
+
+            if (starts.Count == 0)
+            {
+                return false;
+            }
+
+            var tolerance = CalculateProjectedSegmentTolerance(starts, ends, origin, axisU, axisV);
+            if (ProjectedSegmentsFormSimpleFourSidedLoop(starts, ends, origin, axisU, axisV, new Vector2(tolerance, tolerance)))
+            {
+                starts.Clear();
+                ends.Clear();
+                normals.Clear();
+                return false;
+            }
+
+            return starts.Count == normals.Count;
+        }
+
+        private static bool TryBuildProjectedSurfaceSampledRegionSegments(
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 hoverNormal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            Vector2 boundsMin,
+            Vector2 boundsMax,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            int sampleCount,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var selected = new HashSet<int>[candidates.Count];
+            for (var index = 0; index < selected.Length; index++)
+            {
+                selected[index] = new HashSet<int>();
+            }
+
+            var width = boundsMax.x - boundsMin.x;
+            var height = boundsMax.y - boundsMin.y;
+            if (width <= 0.000001f || height <= 0.000001f)
+            {
+                return false;
+            }
+
+            var step = new Vector2(width / sampleCount, height / sampleCount);
+            for (var y = 0; y < sampleCount; y++)
+            {
+                for (var x = 0; x < sampleCount; x++)
+                {
+                    var sample = new Vector2(
+                        boundsMin.x + (x + 0.5f) * step.x,
+                        boundsMin.y + (y + 0.5f) * step.y);
+                    if (!PointInsideProjectedPolygon(sample, clippingPolygon))
+                    {
+                        continue;
+                    }
+
+                    CollectNearestProjectedSurfaceRayTriangle(
+                        candidates,
+                        origin + axisU * sample.x + axisV * sample.y,
+                        hoverNormal,
+                        minimumNormalDot,
+                        minimumDepth,
+                        maximumDepth,
+                        selected);
+                }
+            }
+
+            var anySelected = false;
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                if (selected[filterIndex].Count == 0)
+                {
+                    continue;
+                }
+
+                anySelected = true;
+                BuildSelectedSurfaceSegmentsForFilter(
+                    candidates[filterIndex],
+                    selected[filterIndex],
+                    starts,
+                    ends,
+                    normals);
+            }
+
+            if (!anySelected || starts.Count == 0 || starts.Count != normals.Count)
+            {
+                starts.Clear();
+                ends.Clear();
+                normals.Clear();
+                return false;
+            }
+
+            var tolerance = CalculateProjectedSegmentTolerance(starts, ends, origin, axisU, axisV);
+            if (ProjectedSegmentsFormSimpleFourSidedLoop(starts, ends, origin, axisU, axisV, new Vector2(tolerance, tolerance)))
+            {
+                starts.Clear();
+                ends.Clear();
+                normals.Clear();
+                return false;
+            }
+
+            return true;
+        }
+
+        private static void CollectNearestProjectedSurfaceRayTriangle(
+            List<MeshFilter> candidates,
+            Vector3 hoverPoint,
+            Vector3 hoverNormal,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            HashSet<int>[] selected)
+        {
+            var rayOrigin = hoverPoint + hoverNormal * 0.02f;
+            var rayDirection = -hoverNormal;
+            var bestFilterIndex = -1;
+            var bestTriangle = -1;
+            var nearest = float.MaxValue;
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                var filter = candidates[filterIndex];
+                var mesh = filter != null ? filter.sharedMesh : null;
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var vertices = mesh.vertices;
+                var triangles = mesh.triangles;
+                for (var triangleIndex = 0; triangleIndex + 2 < triangles.Length; triangleIndex += 3)
+                {
+                    var a = filter.transform.TransformPoint(vertices[triangles[triangleIndex]]);
+                    var b = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 1]]);
+                    var c = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 2]]);
+                    var triangleNormal = Vector3.Cross(b - a, c - a);
+                    if (triangleNormal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    if (!TryOrientProjectedNormal(triangleNormal.normalized, hoverNormal, minimumNormalDot, out triangleNormal))
+                    {
+                        continue;
+                    }
+
+                    float distance;
+                    if (!RayTriangle(rayOrigin, rayDirection, a, b, c, out distance) ||
+                        distance <= minimumDepth ||
+                        distance > maximumDepth ||
+                        distance >= nearest)
+                    {
+                        continue;
+                    }
+
+                    nearest = distance;
+                    bestFilterIndex = filterIndex;
+                    bestTriangle = triangleIndex / 3;
+                }
+            }
+
+            if (bestFilterIndex >= 0 && bestTriangle >= 0)
+            {
+                selected[bestFilterIndex].Add(bestTriangle);
+            }
+        }
+
+        private static void BuildSelectedSurfaceSegmentsForFilter(
+            MeshFilter filter,
+            HashSet<int> selectedTriangles,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var mesh = filter != null ? filter.sharedMesh : null;
+            if (mesh == null || selectedTriangles.Count == 0)
+            {
+                return;
+            }
+
+            var vertices = mesh.vertices;
+            var triangles = mesh.triangles;
+            var triangleCount = triangles.Length / 3;
+            var selected = new bool[triangleCount];
+            foreach (var triangle in selectedTriangles)
+            {
+                if (triangle >= 0 && triangle < triangleCount)
+                {
+                    selected[triangle] = true;
+                }
+            }
+
+            BuildSegmentsForSelectedTriangleMask(filter, selected, starts, ends, normals);
+        }
+
+        private static void BuildConnectedSurfaceSegmentsForFilter(
+            MeshFilter filter,
+            int seedTriangle,
+            Vector3 hoverNormal,
+            Vector3 origin,
+            Vector3 axisU,
+            Vector3 axisV,
+            float minimumNormalDot,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var mesh = filter != null ? filter.sharedMesh : null;
+            if (mesh == null)
+            {
+                return;
+            }
+
+            var vertices = mesh.vertices;
+            var triangles = mesh.triangles;
+            var triangleCount = triangles.Length / 3;
+            if (seedTriangle < 0 || seedTriangle >= triangleCount)
+            {
+                return;
+            }
+
+            var accepted = new bool[triangleCount];
+            var selected = new bool[triangleCount];
+            var triA = new Vector3[triangleCount];
+            var triB = new Vector3[triangleCount];
+            var triC = new Vector3[triangleCount];
+            var triNormals = new Vector3[triangleCount];
+            var edgeTriangles = new Dictionary<string, List<int>>();
+            for (var triangle = 0; triangle < triangleCount; triangle++)
+            {
+                var baseIndex = triangle * 3;
+                var a = filter.transform.TransformPoint(vertices[triangles[baseIndex]]);
+                var b = filter.transform.TransformPoint(vertices[triangles[baseIndex + 1]]);
+                var c = filter.transform.TransformPoint(vertices[triangles[baseIndex + 2]]);
+                var triangleNormal = Vector3.Cross(b - a, c - a);
+                if (triangleNormal.sqrMagnitude < 0.000001f)
+                {
+                    continue;
+                }
+                triangleNormal.Normalize();
+
+                triA[triangle] = a;
+                triB[triangle] = b;
+                triC[triangle] = c;
+                accepted[triangle] = TryOrientProjectedNormal(triangleNormal, hoverNormal, minimumNormalDot, out var orientedNormal);
+                triNormals[triangle] = orientedNormal;
+                if (!accepted[triangle])
+                {
+                    continue;
+                }
+
+                RegisterTriangleEdge(edgeTriangles, a, b, triangle);
+                RegisterTriangleEdge(edgeTriangles, b, c, triangle);
+                RegisterTriangleEdge(edgeTriangles, c, a, triangle);
+            }
+
+            if (!accepted[seedTriangle])
+            {
+                return;
+            }
+
+            var queue = new Queue<int>();
+            selected[seedTriangle] = true;
+            queue.Enqueue(seedTriangle);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                EnqueueConnectedTriangles(edgeTriangles, selected, accepted, triA[current], triB[current], current, queue);
+                EnqueueConnectedTriangles(edgeTriangles, selected, accepted, triB[current], triC[current], current, queue);
+                EnqueueConnectedTriangles(edgeTriangles, selected, accepted, triC[current], triA[current], current, queue);
+            }
+
+            const float creaseAngle = 25f;
+            var creaseDot = Mathf.Cos(creaseAngle * Mathf.Deg2Rad);
+            BuildSegmentsForSelectedTriangleMask(filter, selected, starts, ends, normals);
+        }
+
+        private static void BuildSegmentsForSelectedTriangleMask(
+            MeshFilter filter,
+            bool[] selected,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var mesh = filter != null ? filter.sharedMesh : null;
+            if (mesh == null || selected == null)
+            {
+                return;
+            }
+
+            var vertices = mesh.vertices;
+            var triangles = mesh.triangles;
+            var triangleCount = Mathf.Min(selected.Length, triangles.Length / 3);
+            var triA = new Vector3[triangleCount];
+            var triB = new Vector3[triangleCount];
+            var triC = new Vector3[triangleCount];
+            var triNormals = new Vector3[triangleCount];
+            var edgeTriangles = new Dictionary<string, List<int>>();
+            for (var triangle = 0; triangle < triangleCount; triangle++)
+            {
+                var baseIndex = triangle * 3;
+                var a = filter.transform.TransformPoint(vertices[triangles[baseIndex]]);
+                var b = filter.transform.TransformPoint(vertices[triangles[baseIndex + 1]]);
+                var c = filter.transform.TransformPoint(vertices[triangles[baseIndex + 2]]);
+                var triangleNormal = Vector3.Cross(b - a, c - a);
+                if (triangleNormal.sqrMagnitude < 0.000001f)
+                {
+                    continue;
+                }
+                triangleNormal.Normalize();
+
+                triA[triangle] = a;
+                triB[triangle] = b;
+                triC[triangle] = c;
+                triNormals[triangle] = triangleNormal;
+
+                RegisterTriangleEdge(edgeTriangles, a, b, triangle);
+                RegisterTriangleEdge(edgeTriangles, b, c, triangle);
+                RegisterTriangleEdge(edgeTriangles, c, a, triangle);
+            }
+
+            const float creaseAngle = 25f;
+            var creaseDot = Mathf.Cos(creaseAngle * Mathf.Deg2Rad);
+            for (var triangle = 0; triangle < triangleCount; triangle++)
+            {
+                if (!selected[triangle])
+                {
+                    continue;
+                }
+
+                AddConnectedRegionEdge(edgeTriangles, selected, triA[triangle], triB[triangle], triNormals[triangle], starts, ends, normals);
+                AddConnectedRegionEdge(edgeTriangles, selected, triB[triangle], triC[triangle], triNormals[triangle], starts, ends, normals);
+                AddConnectedRegionEdge(edgeTriangles, selected, triC[triangle], triA[triangle], triNormals[triangle], starts, ends, normals);
+
+                AddConnectedRegionCrease(edgeTriangles, selected, triA[triangle], triB[triangle], triNormals, creaseDot, starts, ends, normals);
+                AddConnectedRegionCrease(edgeTriangles, selected, triB[triangle], triC[triangle], triNormals, creaseDot, starts, ends, normals);
+                AddConnectedRegionCrease(edgeTriangles, selected, triC[triangle], triA[triangle], triNormals, creaseDot, starts, ends, normals);
+            }
+        }
+
+        private static float CalculateProjectedSegmentTolerance(
+            List<Vector3> starts,
+            List<Vector3> ends,
+            Vector3 origin,
+            Vector3 axisU,
+            Vector3 axisV)
+        {
+            var min = ProjectToHoverPlane(starts[0], origin, axisU, axisV);
+            var max = min;
+            for (var index = 0; index < starts.Count; index++)
+            {
+                var a = ProjectToHoverPlane(starts[index], origin, axisU, axisV);
+                var b = ProjectToHoverPlane(ends[index], origin, axisU, axisV);
+                min = Vector2.Min(min, Vector2.Min(a, b));
+                max = Vector2.Max(max, Vector2.Max(a, b));
+            }
+
+            return Mathf.Max(0.01f, Mathf.Max(max.x - min.x, max.y - min.y) * 0.01f);
+        }
+
+        private static void RegisterTriangleEdge(Dictionary<string, List<int>> edgeTriangles, Vector3 a, Vector3 b, int triangle)
+        {
+            var key = EdgeKey(a, b);
+            List<int> triangles;
+            if (!edgeTriangles.TryGetValue(key, out triangles))
+            {
+                triangles = new List<int>();
+                edgeTriangles[key] = triangles;
+            }
+            triangles.Add(triangle);
+        }
+
+        private static void EnqueueConnectedTriangles(
+            Dictionary<string, List<int>> edgeTriangles,
+            bool[] selected,
+            bool[] accepted,
+            Vector3 a,
+            Vector3 b,
+            int current,
+            Queue<int> queue)
+        {
+            List<int> neighbors;
+            if (!edgeTriangles.TryGetValue(EdgeKey(a, b), out neighbors))
+            {
+                return;
+            }
+
+            for (var index = 0; index < neighbors.Count; index++)
+            {
+                var neighbor = neighbors[index];
+                if (neighbor == current || selected[neighbor] || !accepted[neighbor])
+                {
+                    continue;
+                }
+
+                selected[neighbor] = true;
+                queue.Enqueue(neighbor);
+            }
+        }
+
+        private static void AddConnectedRegionEdge(
+            Dictionary<string, List<int>> edgeTriangles,
+            bool[] selected,
+            Vector3 a,
+            Vector3 b,
+            Vector3 normal,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            List<int> neighbors;
+            if (!edgeTriangles.TryGetValue(EdgeKey(a, b), out neighbors))
+            {
+                return;
+            }
+
+            var selectedCount = 0;
+            for (var index = 0; index < neighbors.Count; index++)
+            {
+                if (selected[neighbors[index]])
+                {
+                    selectedCount++;
+                }
+            }
+            if (selectedCount > 1)
+            {
+                return;
+            }
+
+            AddUniqueWorldSegment(a, b, normal, starts, ends, normals);
+        }
+
+        private static void AddConnectedRegionCrease(
+            Dictionary<string, List<int>> edgeTriangles,
+            bool[] selected,
+            Vector3 a,
+            Vector3 b,
+            Vector3[] triNormals,
+            float creaseDot,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            List<int> neighbors;
+            if (!edgeTriangles.TryGetValue(EdgeKey(a, b), out neighbors) || neighbors.Count < 2)
+            {
+                return;
+            }
+
+            var first = -1;
+            var second = -1;
+            for (var index = 0; index < neighbors.Count; index++)
+            {
+                if (!selected[neighbors[index]])
+                {
+                    continue;
+                }
+                if (first < 0) first = neighbors[index];
+                else
+                {
+                    second = neighbors[index];
+                    break;
+                }
+            }
+            if (first < 0 || second < 0 || Vector3.Dot(triNormals[first], triNormals[second]) >= creaseDot)
+            {
+                return;
+            }
+
+            AddUniqueWorldSegment(a, b, (triNormals[first] + triNormals[second]).normalized, starts, ends, normals);
+        }
+
+        private static void AddUniqueWorldSegment(
+            Vector3 a,
+            Vector3 b,
+            Vector3 normal,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            if ((b - a).sqrMagnitude < 0.000001f)
+            {
+                return;
+            }
+
+            var key = EdgeKey(a, b);
+            for (var index = 0; index < starts.Count; index++)
+            {
+                if (string.Equals(EdgeKey(starts[index], ends[index]), key, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            starts.Add(a);
+            ends.Add(b);
+            normals.Add(normal.sqrMagnitude > 0.000001f ? normal.normalized : Vector3.up);
+        }
+
+        private static string EdgeKey(Vector3 a, Vector3 b)
+        {
+            var aKey = QuantizedWorldPointKey(a);
+            var bKey = QuantizedWorldPointKey(b);
+            return string.CompareOrdinal(aKey, bKey) < 0 ? aKey + "|" + bKey : bKey + "|" + aKey;
+        }
+
+        private static List<Vector2> BuildConvexHull(List<Vector2> points)
+        {
+            var hull = new List<Vector2>();
+            if (points == null || points.Count < 3)
+            {
+                return hull;
+            }
+
+            points.Sort(CompareProjectedPoints);
+            var lower = new List<Vector2>();
+            for (var index = 0; index < points.Count; index++)
+            {
+                while (lower.Count >= 2 && Cross(lower[lower.Count - 2], lower[lower.Count - 1], points[index]) <= 0f)
+                {
+                    lower.RemoveAt(lower.Count - 1);
+                }
+                lower.Add(points[index]);
+            }
+
+            var upper = new List<Vector2>();
+            for (var index = points.Count - 1; index >= 0; index--)
+            {
+                while (upper.Count >= 2 && Cross(upper[upper.Count - 2], upper[upper.Count - 1], points[index]) <= 0f)
+                {
+                    upper.RemoveAt(upper.Count - 1);
+                }
+                upper.Add(points[index]);
+            }
+
+            lower.RemoveAt(lower.Count - 1);
+            upper.RemoveAt(upper.Count - 1);
+            hull.AddRange(lower);
+            hull.AddRange(upper);
+            return hull;
+        }
+
+        private static int CompareProjectedPoints(Vector2 a, Vector2 b)
+        {
+            var xCompare = a.x.CompareTo(b.x);
+            return xCompare != 0 ? xCompare : a.y.CompareTo(b.y);
+        }
+
+        private static float Cross(Vector2 origin, Vector2 a, Vector2 b)
+        {
+            return (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+        }
+
+        private float CalculateHoverProjectionMinimumDepth(GridSurfaceHit hit, Vector3 origin, Vector3 normal)
+        {
+            if (hit.PlacedCell == null)
+            {
+                return hit.IsPillar ? 0f : 0.04f;
+            }
+
+            Vector3[] placedCellCorners;
+            if (!TryGetPlacedCellCorners(hit.PlacedCell, out placedCellCorners))
+            {
+                return 0.04f;
+            }
+
+            var deepest = 0f;
+            for (var index = 0; index < placedCellCorners.Length; index++)
+            {
+                deepest = Mathf.Max(deepest, Vector3.Dot(origin - placedCellCorners[index], normal));
+            }
+
+            return Mathf.Clamp(deepest * 0.14f, 0.08f, 0.35f);
+        }
+
+        private bool TryGetPlacedCellCorners(GeneratedPlacedCellSurface placedCell, out Vector3[] corners)
+        {
+            corners = null;
+            if (placedCell == null)
+            {
+                return false;
+            }
+
+            int quadId;
+            int tileX;
+            int tileZ;
+            int band;
+            if (!TryParseUnifiedCellKey(placedCell.PlacementKey, out quadId, out tileX, out tileZ, out band))
+            {
+                return false;
+            }
+
+            Quad sourceQuad;
+            if (!TryFindQuadById(quadId, out sourceQuad))
+            {
+                return false;
+            }
+
+            return TryBuildUnifiedCellCorners(
+                sourceQuad,
+                tileX,
+                tileZ,
+                band,
+                BandOverlapsWaterSurface(band),
+                out corners);
+        }
+
+        private static bool ProjectedSegmentsAreRectangularFace(
+            List<Vector3> starts,
+            List<Vector3> ends,
+            Vector3 origin,
+            Vector3 axisU,
+            Vector3 axisV,
+            Vector2 boundsMin,
+            Vector2 boundsMax,
+            Vector2 cellSize)
+        {
+            if (starts.Count < 4 || starts.Count != ends.Count)
+            {
+                return false;
+            }
+
+            if (ProjectedSegmentsFormSimpleFourSidedLoop(starts, ends, origin, axisU, axisV, cellSize))
+            {
+                return true;
+            }
+
+            var min = new Vector2(float.MaxValue, float.MaxValue);
+            var max = new Vector2(float.MinValue, float.MinValue);
+            var projected = new List<Vector2>(starts.Count * 2);
+            for (var index = 0; index < starts.Count; index++)
+            {
+                var a = ProjectToHoverPlane(starts[index], origin, axisU, axisV);
+                var b = ProjectToHoverPlane(ends[index], origin, axisU, axisV);
+                projected.Add(a);
+                projected.Add(b);
+                min = Vector2.Min(min, Vector2.Min(a, b));
+                max = Vector2.Max(max, Vector2.Max(a, b));
+            }
+
+            var tolerance = Mathf.Max(cellSize.x, cellSize.y) * 1.5f;
+
+            for (var index = 0; index < projected.Count; index++)
+            {
+                var point = projected[index];
+                var onRectEdge =
+                    Mathf.Abs(point.x - min.x) <= tolerance ||
+                    Mathf.Abs(point.x - max.x) <= tolerance ||
+                    Mathf.Abs(point.y - min.y) <= tolerance ||
+                    Mathf.Abs(point.y - max.y) <= tolerance;
+                if (!onRectEdge)
+                {
+                    return false;
+                }
+            }
+
+            var width = max.x - min.x;
+            var height = max.y - min.y;
+            if (width <= tolerance || height <= tolerance)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool ProjectedSegmentsFormSimpleFourSidedLoop(
+            List<Vector3> starts,
+            List<Vector3> ends,
+            Vector3 origin,
+            Vector3 axisU,
+            Vector3 axisV,
+            Vector2 cellSize)
+        {
+            var tolerance = Mathf.Max(cellSize.x, cellSize.y) * 1.5f;
+            var unique = new List<Vector2>();
+            for (var index = 0; index < starts.Count; index++)
+            {
+                AddUniqueProjectedPoint(unique, ProjectToHoverPlane(starts[index], origin, axisU, axisV), tolerance);
+                AddUniqueProjectedPoint(unique, ProjectToHoverPlane(ends[index], origin, axisU, axisV), tolerance);
+                if (unique.Count > 4)
+                {
+                    return false;
+                }
+            }
+
+            if (unique.Count != 4)
+            {
+                return false;
+            }
+
+            var edgeUse = new int[4];
+            for (var line = 0; line < starts.Count; line++)
+            {
+                var a = FindProjectedPointIndex(unique, ProjectToHoverPlane(starts[line], origin, axisU, axisV), tolerance);
+                var b = FindProjectedPointIndex(unique, ProjectToHoverPlane(ends[line], origin, axisU, axisV), tolerance);
+                if (a < 0 || b < 0 || a == b)
+                {
+                    return false;
+                }
+                edgeUse[a]++;
+                edgeUse[b]++;
+            }
+
+            for (var index = 0; index < edgeUse.Length; index++)
+            {
+                if (edgeUse[index] != 2)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void AddUniqueProjectedPoint(List<Vector2> points, Vector2 point, float tolerance)
+        {
+            if (FindProjectedPointIndex(points, point, tolerance) >= 0)
+            {
+                return;
+            }
+
+            points.Add(point);
+        }
+
+        private static int FindProjectedPointIndex(List<Vector2> points, Vector2 point, float tolerance)
+        {
+            var toleranceSqr = tolerance * tolerance;
+            for (var index = 0; index < points.Count; index++)
+            {
+                if ((points[index] - point).sqrMagnitude <= toleranceSqr)
+                {
+                    return index;
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool ProjectedSegmentNormalsMatchHoverFace(List<Vector3> normals, Vector3 hoverNormal)
+        {
+            if (normals.Count == 0)
+            {
+                return true;
+            }
+
+            var minimumDot = Mathf.Cos(8f * Mathf.Deg2Rad);
+            for (var index = 0; index < normals.Count; index++)
+            {
+                if (normals[index].sqrMagnitude < 0.000001f)
+                {
+                    continue;
+                }
+
+                if (Vector3.Dot(normals[index].normalized, hoverNormal) < minimumDot)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private List<MeshFilter> GatherProjectionMeshCandidates(GridSurfaceHit hit)
+        {
+            var candidates = new List<MeshFilter>();
+            if (hit.PlacedCell != null)
+            {
+                AddProjectionVolumeCandidate(candidates, hit.PlacedCell.GetComponent<MeshFilter>());
+                var childFilters = hit.PlacedCell.GetComponentsInChildren<MeshFilter>(true);
+                for (var index = 0; index < childFilters.Length; index++)
+                {
+                    var filter = childFilters[index];
+                    if (filter == null || filter.transform == hit.PlacedCell.transform)
+                    {
+                        continue;
+                    }
+
+                    var renderer = filter.GetComponent<MeshRenderer>();
+                    if (renderer == null || !renderer.enabled || filter.sharedMesh == null ||
+                        IsProjectionPlaneOnlyMesh(filter.sharedMesh))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add(filter);
+                }
+            }
+            else
+            {
+                if (hit.Collider != null)
+                {
+                    AddProjectionVolumeCandidate(candidates, hit.Collider.GetComponent<MeshFilter>());
+                }
+                if (hit.IsPillar && pillarBuildingTilesObject != null)
+                {
+                    AddChildProjectionVolumeCandidates(candidates, pillarBuildingTilesObject.transform);
+                }
+                foreach (var entry in placedCells)
+                {
+                    var placed = entry.Value;
+                    if (placed == null)
+                    {
+                        continue;
+                    }
+
+                    AddProjectionVolumeCandidate(candidates, placed.GetComponent<MeshFilter>());
+                    var childFilters = placed.GetComponentsInChildren<MeshFilter>(true);
+                    for (var index = 0; index < childFilters.Length; index++)
+                    {
+                        var filter = childFilters[index];
+                        if (filter == null || filter.transform == placed.transform)
+                        {
+                            continue;
+                        }
+
+                        var renderer = filter.GetComponent<MeshRenderer>();
+                        if (renderer == null || !renderer.enabled || filter.sharedMesh == null ||
+                            IsProjectionPlaneOnlyMesh(filter.sharedMesh))
+                        {
+                            continue;
+                        }
+
+                        candidates.Add(filter);
+                    }
+                }
+            }
+
+            return candidates;
+        }
+
+        private static void AddChildProjectionVolumeCandidates(List<MeshFilter> candidates, Transform root)
+        {
+            if (root == null)
+            {
+                return;
+            }
+
+            var filters = root.GetComponentsInChildren<MeshFilter>(true);
+            for (var index = 0; index < filters.Length; index++)
+            {
+                var filter = filters[index];
+                var renderer = filter != null ? filter.GetComponent<MeshRenderer>() : null;
+                if (renderer == null || !renderer.enabled || filter.sharedMesh == null ||
+                    IsProjectionPlaneOnlyMesh(filter.sharedMesh))
+                {
+                    continue;
+                }
+
+                candidates.Add(filter);
+            }
+        }
+
+        private static void AddProjectionVolumeCandidate(List<MeshFilter> candidates, MeshFilter filter)
+        {
+            if (filter == null || filter.sharedMesh == null || IsProjectionPlaneOnlyMesh(filter.sharedMesh))
+            {
+                return;
+            }
+
+            candidates.Add(filter);
+        }
+
+        private static void BuildProjectedSurfaceBoundary(
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 normal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            Vector2 boundsMin,
+            Vector2 boundsMax,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            int sampleCount,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var width = boundsMax.x - boundsMin.x;
+            var height = boundsMax.y - boundsMin.y;
+            if (width <= 0.000001f || height <= 0.000001f || sampleCount < 2)
+            {
+                return;
+            }
+
+            var samples = new ProjectedSurfaceSample[sampleCount, sampleCount];
+            var step = new Vector2(width / sampleCount, height / sampleCount);
+            for (var y = 0; y < sampleCount; y++)
+            {
+                for (var x = 0; x < sampleCount; x++)
+                {
+                    var sample = new Vector2(
+                        boundsMin.x + (x + 0.5f) * step.x,
+                        boundsMin.y + (y + 0.5f) * step.y);
+                    if (!PointInsideProjectedPolygon(sample, clippingPolygon))
+                    {
+                        continue;
+                    }
+
+                    var hoverPoint = origin + axisU * sample.x + axisV * sample.y;
+                    Vector3 hitPoint;
+                    Vector3 hitNormal;
+                    if (!TryProjectSurfaceHit(candidates, hoverPoint, normal, minimumNormalDot, minimumDepth, maximumDepth, out hitPoint, out hitNormal))
+                    {
+                        continue;
+                    }
+
+                    samples[x, y] = new ProjectedSurfaceSample
+                    {
+                        Accepted = true,
+                        Point = hitPoint,
+                        Normal = hitNormal
+                    };
+                }
+            }
+
+            if (ProjectedSurfaceSamplesFillRectangle(samples, sampleCount))
+            {
+                AddProjectedSurfaceCreaseFallback(
+                    candidates,
+                    origin,
+                    normal,
+                    axisU,
+                    axisV,
+                    clippingPolygon,
+                    minimumNormalDot,
+                    minimumDepth,
+                    maximumDepth,
+                    starts,
+                    ends,
+                    normals);
+                return;
+            }
+
+            for (var y = 0; y < sampleCount; y++)
+            {
+                for (var x = 0; x < sampleCount; x++)
+                {
+                    if (!samples[x, y].Accepted)
+                    {
+                        continue;
+                    }
+
+                    var min = new Vector2(boundsMin.x + x * step.x, boundsMin.y + y * step.y);
+                    var max = min + step;
+                    if (y == 0 || !samples[x, y - 1].Accepted)
+                    {
+                        AddProjectedSurfaceBoundaryEdge(candidates, origin, normal, axisU, axisV, minimumNormalDot, minimumDepth, maximumDepth, min, new Vector2(max.x, min.y), samples[x, y], starts, ends, normals);
+                    }
+
+                    if (x == sampleCount - 1 || !samples[x + 1, y].Accepted)
+                    {
+                        AddProjectedSurfaceBoundaryEdge(candidates, origin, normal, axisU, axisV, minimumNormalDot, minimumDepth, maximumDepth, new Vector2(max.x, min.y), max, samples[x, y], starts, ends, normals);
+                    }
+
+                    if (y == sampleCount - 1 || !samples[x, y + 1].Accepted)
+                    {
+                        AddProjectedSurfaceBoundaryEdge(candidates, origin, normal, axisU, axisV, minimumNormalDot, minimumDepth, maximumDepth, max, new Vector2(min.x, max.y), samples[x, y], starts, ends, normals);
+                    }
+
+                    if (x == 0 || !samples[x - 1, y].Accepted)
+                    {
+                        AddProjectedSurfaceBoundaryEdge(candidates, origin, normal, axisU, axisV, minimumNormalDot, minimumDepth, maximumDepth, new Vector2(min.x, max.y), min, samples[x, y], starts, ends, normals);
+                    }
+                }
+            }
+        }
+
+        private static void BuildProjectedSurfaceOutlineFromClippedTriangles(
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 normal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            var edgeStarts = new Dictionary<string, Vector3>();
+            var edgeEnds = new Dictionary<string, Vector3>();
+            var edgeNormals = new Dictionary<string, List<Vector3>>();
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                var filter = candidates[filterIndex];
+                var mesh = filter != null ? filter.sharedMesh : null;
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var vertices = mesh.vertices;
+                var triangles = mesh.triangles;
+                for (var triangleIndex = 0; triangleIndex + 2 < triangles.Length; triangleIndex += 3)
+                {
+                    var a = filter.transform.TransformPoint(vertices[triangles[triangleIndex]]);
+                    var b = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 1]]);
+                    var c = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 2]]);
+                    var triangleNormal = Vector3.Cross(b - a, c - a);
+                    if (triangleNormal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    if (!TryOrientProjectedNormal(triangleNormal.normalized, normal, minimumNormalDot, out triangleNormal))
+                    {
+                        continue;
+                    }
+
+                    var polygon = new List<Vector3>(3) { a, b, c };
+                    ClipProjectedSurfacePolygon(polygon, origin, normal, axisU, axisV, clippingPolygon, minimumDepth, maximumDepth);
+                    if (polygon.Count < 3)
+                    {
+                        continue;
+                    }
+
+                    for (var index = 0; index < polygon.Count; index++)
+                    {
+                        RegisterCreaseCandidateEdge(
+                            edgeStarts,
+                            edgeEnds,
+                            edgeNormals,
+                            polygon[index],
+                            polygon[(index + 1) % polygon.Count],
+                            triangleNormal);
+                    }
+                }
+            }
+
+            foreach (var pair in edgeStarts)
+            {
+                List<Vector3> edgeNormalList;
+                if (!edgeNormals.TryGetValue(pair.Key, out edgeNormalList) || edgeNormalList.Count != 1)
+                {
+                    continue;
+                }
+
+                Vector3 end;
+                if (!edgeEnds.TryGetValue(pair.Key, out end) || (end - pair.Value).sqrMagnitude < 0.000001f)
+                {
+                    continue;
+                }
+
+                starts.Add(pair.Value);
+                ends.Add(end);
+                normals.Add(edgeNormalList[0]);
+            }
+        }
+
+        private static void ClipProjectedSurfacePolygon(
+            List<Vector3> polygon,
+            Vector3 origin,
+            Vector3 normal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumDepth,
+            float maximumDepth)
+        {
+            ClipWorldPolygonByValue(
+                polygon,
+                delegate(Vector3 point)
+                {
+                    return Vector3.Dot(origin - point, normal) - minimumDepth;
+                });
+            ClipWorldPolygonByValue(
+                polygon,
+                delegate(Vector3 point)
+                {
+                    return maximumDepth - Vector3.Dot(origin - point, normal);
+                });
+
+            for (var edgeIndex = 0; edgeIndex < clippingPolygon.Count && polygon.Count >= 3; edgeIndex++)
+            {
+                var clipA = clippingPolygon[edgeIndex];
+                var clipB = clippingPolygon[(edgeIndex + 1) % clippingPolygon.Count];
+                var clipEdge = clipB - clipA;
+                ClipWorldPolygonByValue(
+                    polygon,
+                    delegate(Vector3 point)
+                    {
+                        var projected = ProjectToHoverPlane(point, origin, axisU, axisV);
+                        var toPoint = projected - clipA;
+                        return clipEdge.x * toPoint.y - clipEdge.y * toPoint.x;
+                    });
+            }
+        }
+
+        private static void ClipWorldPolygonByValue(List<Vector3> polygon, Func<Vector3, float> signedDistance)
+        {
+            const float epsilon = 0.00001f;
+            if (polygon.Count == 0)
+            {
+                return;
+            }
+
+            var input = new List<Vector3>(polygon);
+            polygon.Clear();
+            var previous = input[input.Count - 1];
+            var previousValue = signedDistance(previous);
+            var previousInside = previousValue >= -epsilon;
+            for (var index = 0; index < input.Count; index++)
+            {
+                var current = input[index];
+                var currentValue = signedDistance(current);
+                var currentInside = currentValue >= -epsilon;
+                if (currentInside != previousInside)
+                {
+                    var denominator = previousValue - currentValue;
+                    var t = Mathf.Abs(denominator) > 0.000001f ? previousValue / denominator : 0f;
+                    polygon.Add(Vector3.Lerp(previous, current, Mathf.Clamp01(t)));
+                }
+                if (currentInside)
+                {
+                    polygon.Add(current);
+                }
+
+                previous = current;
+                previousValue = currentValue;
+                previousInside = currentInside;
+            }
+        }
+
+        private struct ProjectedSurfaceSample
+        {
+            public bool Accepted;
+            public Vector3 Point;
+            public Vector3 Normal;
+        }
+
+        private static bool ProjectedSurfaceSamplesFillRectangle(ProjectedSurfaceSample[,] samples, int sampleCount)
+        {
+            var acceptedCount = 0;
+            var minX = sampleCount;
+            var minY = sampleCount;
+            var maxX = -1;
+            var maxY = -1;
+            for (var y = 0; y < sampleCount; y++)
+            {
+                for (var x = 0; x < sampleCount; x++)
+                {
+                    if (!samples[x, y].Accepted)
+                    {
+                        continue;
+                    }
+
+                    acceptedCount++;
+                    minX = Mathf.Min(minX, x);
+                    minY = Mathf.Min(minY, y);
+                    maxX = Mathf.Max(maxX, x);
+                    maxY = Mathf.Max(maxY, y);
+                }
+            }
+
+            if (acceptedCount == 0 || minX > maxX || minY > maxY)
+            {
+                return false;
+            }
+
+            var boundingArea = (maxX - minX + 1) * (maxY - minY + 1);
+            if (acceptedCount != boundingArea)
+            {
+                return false;
+            }
+
+            return minX == 0 && minY == 0 && maxX == sampleCount - 1 && maxY == sampleCount - 1;
+        }
+
+        private static void AddProjectedSurfaceCreaseFallback(
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 hoverNormal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            const float creaseAngle = 25f;
+            var creaseDot = Mathf.Cos(creaseAngle * Mathf.Deg2Rad);
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                var filter = candidates[filterIndex];
+                var mesh = filter != null ? filter.sharedMesh : null;
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var vertices = mesh.vertices;
+                var triangles = mesh.triangles;
+                var edges = new Dictionary<string, ProjectedFeatureEdge>();
+                for (var triangleIndex = 0; triangleIndex + 2 < triangles.Length; triangleIndex += 3)
+                {
+                    var a = filter.transform.TransformPoint(vertices[triangles[triangleIndex]]);
+                    var b = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 1]]);
+                    var c = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 2]]);
+                    var triangleNormal = Vector3.Cross(b - a, c - a);
+                    if (triangleNormal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    var accepted = TryOrientProjectedNormal(triangleNormal.normalized, hoverNormal, minimumNormalDot, out triangleNormal);
+
+                    RegisterProjectedFeatureEdge(edges, a, b, triangleNormal, accepted);
+                    RegisterProjectedFeatureEdge(edges, b, c, triangleNormal, accepted);
+                    RegisterProjectedFeatureEdge(edges, c, a, triangleNormal, accepted);
+                }
+
+                foreach (var pair in edges)
+                {
+                    var edge = pair.Value;
+                    if (edge.AcceptedCount == 0)
+                    {
+                        continue;
+                    }
+
+                    var isCrease = edge.AcceptedCount < edge.TotalCount || edge.TotalCount == 1;
+                    for (var a = 0; a < edge.AcceptedNormals.Count && !isCrease; a++)
+                    {
+                        for (var b = a + 1; b < edge.AcceptedNormals.Count; b++)
+                        {
+                            if (Vector3.Dot(edge.AcceptedNormals[a], edge.AcceptedNormals[b]) < creaseDot)
+                            {
+                                isCrease = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!isCrease)
+                    {
+                        continue;
+                    }
+
+                    if ((edge.End - edge.Start).sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    Vector3 clippedStart;
+                    Vector3 clippedEnd;
+                    if (!TryClipProjectedFeatureSegment(
+                            edge.Start,
+                            edge.End,
+                            origin,
+                            hoverNormal,
+                            axisU,
+                            axisV,
+                            clippingPolygon,
+                            minimumDepth,
+                            maximumDepth,
+                            out clippedStart,
+                            out clippedEnd))
+                    {
+                        continue;
+                    }
+
+                    starts.Add(clippedStart);
+                    ends.Add(clippedEnd);
+                    normals.Add(CalculateProjectedFeatureEdgeNormal(edge));
+                }
+            }
+        }
+
+        private struct ProjectedFeatureEdge
+        {
+            public Vector3 Start;
+            public Vector3 End;
+            public int TotalCount;
+            public int AcceptedCount;
+            public List<Vector3> AllNormals;
+            public List<Vector3> AcceptedNormals;
+        }
+
+        private static void RegisterProjectedFeatureEdge(
+            Dictionary<string, ProjectedFeatureEdge> edges,
+            Vector3 a,
+            Vector3 b,
+            Vector3 normal,
+            bool accepted)
+        {
+            var aKey = QuantizedWorldPointKey(a);
+            var bKey = QuantizedWorldPointKey(b);
+            var key = string.CompareOrdinal(aKey, bKey) < 0 ? aKey + "|" + bKey : bKey + "|" + aKey;
+            ProjectedFeatureEdge edge;
+            if (!edges.TryGetValue(key, out edge))
+            {
+                edge = new ProjectedFeatureEdge
+                {
+                    Start = a,
+                    End = b,
+                    AllNormals = new List<Vector3>(),
+                    AcceptedNormals = new List<Vector3>()
+                };
+            }
+
+            edge.TotalCount++;
+            edge.AllNormals.Add(normal);
+            if (accepted)
+            {
+                edge.AcceptedCount++;
+                edge.AcceptedNormals.Add(normal);
+            }
+            edges[key] = edge;
+        }
+
+        private static Vector3 CalculateProjectedFeatureEdgeNormal(ProjectedFeatureEdge edge)
+        {
+            var normal = Vector3.zero;
+            for (var index = 0; index < edge.AllNormals.Count; index++)
+            {
+                normal += edge.AllNormals[index];
+            }
+            if (normal.sqrMagnitude > 0.000001f)
+            {
+                return normal.normalized;
+            }
+
+            for (var index = 0; index < edge.AcceptedNormals.Count; index++)
+            {
+                normal += edge.AcceptedNormals[index];
+            }
+            return normal.sqrMagnitude > 0.000001f ? normal.normalized : Vector3.up;
+        }
+
+        private static bool TryClipProjectedFeatureSegment(
+            Vector3 start,
+            Vector3 end,
+            Vector3 origin,
+            Vector3 hoverNormal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumDepth,
+            float maximumDepth,
+            out Vector3 clippedStart,
+            out Vector3 clippedEnd)
+        {
+            clippedStart = start;
+            clippedEnd = end;
+            var segment = end - start;
+            if (segment.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            var tMin = 0f;
+            var tMax = 1f;
+            if (!ClipSegmentByValue(ref tMin, ref tMax, start, segment, delegate(Vector3 point)
+                {
+                    return Vector3.Dot(origin - point, hoverNormal) - minimumDepth;
+                }) ||
+                !ClipSegmentByValue(ref tMin, ref tMax, start, segment, delegate(Vector3 point)
+                {
+                    return maximumDepth - Vector3.Dot(origin - point, hoverNormal);
+                }))
+            {
+                return false;
+            }
+
+            for (var edgeIndex = 0; edgeIndex < clippingPolygon.Count; edgeIndex++)
+            {
+                var clipA = clippingPolygon[edgeIndex];
+                var clipB = clippingPolygon[(edgeIndex + 1) % clippingPolygon.Count];
+                var clipEdge = clipB - clipA;
+                if (!ClipSegmentByValue(ref tMin, ref tMax, start, segment, delegate(Vector3 point)
+                    {
+                        var projected = ProjectToHoverPlane(point, origin, axisU, axisV);
+                        var toPoint = projected - clipA;
+                        return clipEdge.x * toPoint.y - clipEdge.y * toPoint.x;
+                    }))
+                {
+                    return false;
+                }
+            }
+
+            if (tMax - tMin <= 0.0001f)
+            {
+                return false;
+            }
+
+            clippedStart = start + segment * tMin;
+            clippedEnd = start + segment * tMax;
+            return (clippedEnd - clippedStart).sqrMagnitude > 0.000001f;
+        }
+
+        private static bool ClipSegmentByValue(
+            ref float tMin,
+            ref float tMax,
+            Vector3 start,
+            Vector3 segment,
+            Func<Vector3, float> signedDistance)
+        {
+            const float epsilon = 0.00001f;
+            var startValue = signedDistance(start);
+            var endValue = signedDistance(start + segment);
+            if (startValue >= -epsilon && endValue >= -epsilon)
+            {
+                return true;
+            }
+            if (startValue < -epsilon && endValue < -epsilon)
+            {
+                return false;
+            }
+
+            var denominator = startValue - endValue;
+            if (Mathf.Abs(denominator) <= 0.000001f)
+            {
+                return false;
+            }
+
+            var t = Mathf.Clamp01(startValue / denominator);
+            if (startValue < endValue)
+            {
+                tMin = Mathf.Max(tMin, t);
+            }
+            else
+            {
+                tMax = Mathf.Min(tMax, t);
+            }
+
+            return tMin <= tMax;
+        }
+
+        private static bool ProjectedEdgeInsideHoverVolume(
+            Vector3 start,
+            Vector3 end,
+            Vector3 origin,
+            Vector3 hoverNormal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumDepth,
+            float maximumDepth)
+        {
+            return ProjectedPointInsideHoverVolume(start, origin, hoverNormal, axisU, axisV, clippingPolygon, minimumDepth, maximumDepth) ||
+                ProjectedPointInsideHoverVolume(end, origin, hoverNormal, axisU, axisV, clippingPolygon, minimumDepth, maximumDepth) ||
+                ProjectedPointInsideHoverVolume((start + end) * 0.5f, origin, hoverNormal, axisU, axisV, clippingPolygon, minimumDepth, maximumDepth);
+        }
+
+        private static bool ProjectedPointInsideHoverVolume(
+            Vector3 point,
+            Vector3 origin,
+            Vector3 hoverNormal,
+            Vector3 axisU,
+            Vector3 axisV,
+            List<Vector2> clippingPolygon,
+            float minimumDepth,
+            float maximumDepth)
+        {
+            var projected = ProjectToHoverPlane(point, origin, axisU, axisV);
+            if (!PointInsideProjectedPolygon(projected, clippingPolygon))
+            {
+                return false;
+            }
+
+            var depth = Vector3.Dot(origin - point, hoverNormal);
+            return depth >= minimumDepth && depth <= maximumDepth;
+        }
+
+        private static void RegisterCreaseCandidateEdge(
+            Dictionary<string, Vector3> edgeStarts,
+            Dictionary<string, Vector3> edgeEnds,
+            Dictionary<string, List<Vector3>> edgeNormals,
+            Vector3 a,
+            Vector3 b,
+            Vector3 normal)
+        {
+            var aKey = QuantizedWorldPointKey(a);
+            var bKey = QuantizedWorldPointKey(b);
+            var key = string.CompareOrdinal(aKey, bKey) < 0 ? aKey + "|" + bKey : bKey + "|" + aKey;
+            edgeStarts[key] = a;
+            edgeEnds[key] = b;
+            List<Vector3> normalList;
+            if (!edgeNormals.TryGetValue(key, out normalList))
+            {
+                normalList = new List<Vector3>();
+                edgeNormals[key] = normalList;
+            }
+            normalList.Add(normal);
+        }
+
+        private static void AddProjectedSurfaceBoundaryEdge(
+            List<MeshFilter> candidates,
+            Vector3 origin,
+            Vector3 normal,
+            Vector3 axisU,
+            Vector3 axisV,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            Vector2 edgeStart,
+            Vector2 edgeEnd,
+            ProjectedSurfaceSample fallbackSample,
+            List<Vector3> starts,
+            List<Vector3> ends,
+            List<Vector3> normals)
+        {
+            Vector3 start;
+            Vector3 startNormal;
+            if (!TryProjectSurfaceHit(
+                    candidates,
+                    origin + axisU * edgeStart.x + axisV * edgeStart.y,
+                    normal,
+                    minimumNormalDot,
+                    minimumDepth,
+                    maximumDepth,
+                    out start,
+                    out startNormal))
+            {
+                start = fallbackSample.Point;
+                startNormal = fallbackSample.Normal;
+            }
+
+            Vector3 end;
+            Vector3 endNormal;
+            if (!TryProjectSurfaceHit(
+                    candidates,
+                    origin + axisU * edgeEnd.x + axisV * edgeEnd.y,
+                    normal,
+                    minimumNormalDot,
+                    minimumDepth,
+                    maximumDepth,
+                    out end,
+                    out endNormal))
+            {
+                end = fallbackSample.Point;
+                endNormal = fallbackSample.Normal;
+            }
+
+            if ((end - start).sqrMagnitude < 0.000001f)
+            {
+                return;
+            }
+
+            starts.Add(start);
+            ends.Add(end);
+            normals.Add((startNormal + endNormal).sqrMagnitude > 0.000001f ? (startNormal + endNormal).normalized : fallbackSample.Normal);
+        }
+
+        private static bool TryOrientProjectedNormal(
+            Vector3 triangleNormal,
+            Vector3 hoverNormal,
+            float minimumNormalDot,
+            out Vector3 orientedNormal)
+        {
+            orientedNormal = triangleNormal;
+            if (triangleNormal.sqrMagnitude < 0.000001f || hoverNormal.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            triangleNormal.Normalize();
+            hoverNormal.Normalize();
+            var dot = Vector3.Dot(triangleNormal, hoverNormal);
+            if (Mathf.Abs(dot) < minimumNormalDot)
+            {
+                return false;
+            }
+
+            orientedNormal = dot >= 0f ? triangleNormal : -triangleNormal;
+            return true;
+        }
+
+        private static bool TryProjectSurfaceHit(
+            List<MeshFilter> candidates,
+            Vector3 hoverPoint,
+            Vector3 hoverNormal,
+            float minimumNormalDot,
+            float minimumDepth,
+            float maximumDepth,
+            out Vector3 hitPoint,
+            out Vector3 hitNormal)
+        {
+            hitPoint = hoverPoint;
+            hitNormal = hoverNormal;
+            var rayOrigin = hoverPoint + hoverNormal * 0.02f;
+            var rayDirection = -hoverNormal;
+            var nearest = float.MaxValue;
+            var found = false;
+            for (var filterIndex = 0; filterIndex < candidates.Count; filterIndex++)
+            {
+                var filter = candidates[filterIndex];
+                var mesh = filter != null ? filter.sharedMesh : null;
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var vertices = mesh.vertices;
+                var triangles = mesh.triangles;
+                for (var triangleIndex = 0; triangleIndex + 2 < triangles.Length; triangleIndex += 3)
+                {
+                    var a = filter.transform.TransformPoint(vertices[triangles[triangleIndex]]);
+                    var b = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 1]]);
+                    var c = filter.transform.TransformPoint(vertices[triangles[triangleIndex + 2]]);
+                    var triangleNormal = Vector3.Cross(b - a, c - a);
+                    if (triangleNormal.sqrMagnitude < 0.000001f)
+                    {
+                        continue;
+                    }
+                    if (!TryOrientProjectedNormal(triangleNormal.normalized, hoverNormal, minimumNormalDot, out triangleNormal))
+                    {
+                        continue;
+                    }
+
+                    float distance;
+                    if (!RayTriangle(rayOrigin, rayDirection, a, b, c, out distance) ||
+                        distance <= minimumDepth ||
+                        distance > maximumDepth ||
+                        distance >= nearest)
+                    {
+                        continue;
+                    }
+
+                    nearest = distance;
+                    hitPoint = rayOrigin + rayDirection * distance;
+                    hitNormal = triangleNormal;
+                    found = true;
+                }
+            }
+
+            return found;
+        }
+
+        private static bool PointInsideProjectedPolygon(Vector2 point, List<Vector2> polygon)
+        {
+            for (var index = 0; index < polygon.Count; index++)
+            {
+                var a = polygon[index];
+                var b = polygon[(index + 1) % polygon.Count];
+                var edge = b - a;
+                var toPoint = point - a;
+                if (edge.x * toPoint.y - edge.y * toPoint.x < -0.00001f)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool RayTriangle(Vector3 origin, Vector3 direction, Vector3 a, Vector3 b, Vector3 c, out float distance)
+        {
+            distance = 0f;
+            var edge1 = b - a;
+            var edge2 = c - a;
+            var p = Vector3.Cross(direction, edge2);
+            var determinant = Vector3.Dot(edge1, p);
+            if (Mathf.Abs(determinant) < 0.000001f)
+            {
+                return false;
+            }
+
+            var inverseDeterminant = 1f / determinant;
+            var t = origin - a;
+            var u = Vector3.Dot(t, p) * inverseDeterminant;
+            if (u < -0.00001f || u > 1.00001f)
+            {
+                return false;
+            }
+
+            var q = Vector3.Cross(t, edge1);
+            var v = Vector3.Dot(direction, q) * inverseDeterminant;
+            if (v < -0.00001f || u + v > 1.00001f)
+            {
+                return false;
+            }
+
+            distance = Vector3.Dot(edge2, q) * inverseDeterminant;
+            return distance > 0f;
+        }
+
+        private static bool IsProjectionPlaneOnlyMesh(Mesh mesh)
+        {
+            if (mesh == null)
+            {
+                return true;
+            }
+
+            var bounds = mesh.bounds;
+            var thinAxes = 0;
+            if (bounds.size.x < 0.03f) thinAxes++;
+            if (bounds.size.y < 0.03f) thinAxes++;
+            if (bounds.size.z < 0.03f) thinAxes++;
+            if (thinAxes > 0)
+            {
+                return true;
+            }
+
+            var triangles = mesh.triangles;
+            var vertices = mesh.vertices;
+            var normalBuckets = 0;
+            var bucketNormals = new Vector3[6];
+            for (var triangle = 0; triangle + 2 < triangles.Length; triangle += 3)
+            {
+                var a = vertices[triangles[triangle]];
+                var b = vertices[triangles[triangle + 1]];
+                var c = vertices[triangles[triangle + 2]];
+                var cross = Vector3.Cross(b - a, c - a);
+                if (cross.sqrMagnitude < 0.000001f)
+                {
+                    continue;
+                }
+
+                var triangleNormal = cross.normalized;
+                var matched = false;
+                for (var bucket = 0; bucket < normalBuckets; bucket++)
+                {
+                    if (Mathf.Abs(Vector3.Dot(bucketNormals[bucket], triangleNormal)) > 0.98f)
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+
+                if (!matched)
+                {
+                    if (normalBuckets >= bucketNormals.Length)
+                    {
+                        return false;
+                    }
+                    bucketNormals[normalBuckets++] = triangleNormal;
+                }
+            }
+
+            return normalBuckets <= 1;
+        }
+
+        private static Vector2 ProjectToHoverPlane(Vector3 point, Vector3 origin, Vector3 axisU, Vector3 axisV)
+        {
+            var local = point - origin;
+            return new Vector2(Vector3.Dot(local, axisU), Vector3.Dot(local, axisV));
+        }
+
+        private static string QuantizedWorldPointKey(Vector3 point)
+        {
+            const float scale = 10000f;
+            return Mathf.RoundToInt(point.x * scale) + ":" +
+                   Mathf.RoundToInt(point.y * scale) + ":" +
+                   Mathf.RoundToInt(point.z * scale);
+        }
+
+        private static float SignedPolygonArea(List<Vector2> polygon)
+        {
+            var area = 0f;
+            for (var index = 0; index < polygon.Count; index++)
+            {
+                var a = polygon[index];
+                var b = polygon[(index + 1) % polygon.Count];
+                area += a.x * b.y - b.x * a.y;
+            }
+
+            return area * 0.5f;
         }
 
         private void ResolveUnifiedPlacementCell(ref GridSurfaceHit hit)
@@ -2167,14 +5670,25 @@ namespace PillarsAbove
 
         private void ResolvePlacedPlacementCell(ref GridSurfaceHit hit)
         {
-            int quadId;
-            int tileX;
-            int tileZ;
-            int band;
-            if (!TryParseUnifiedCellKey(hit.PlacedCell.PlacementKey, out quadId, out tileX, out tileZ, out band))
+            var parsedQuadId = 0;
+            var parsedTileX = 0;
+            var parsedTileZ = 0;
+            var parsedBand = 0;
+            if (!hit.PlacedCell.HasPlacementIdentity &&
+                !TryParseUnifiedCellKey(
+                    hit.PlacedCell.PlacementKey,
+                    out parsedQuadId,
+                    out parsedTileX,
+                    out parsedTileZ,
+                    out parsedBand))
             {
                 return;
             }
+
+            var quadId = hit.PlacedCell.HasPlacementIdentity ? hit.PlacedCell.PlacementQuadId : parsedQuadId;
+            var tileX = hit.PlacedCell.HasPlacementIdentity ? hit.PlacedCell.PlacementTileX : parsedTileX;
+            var tileZ = hit.PlacedCell.HasPlacementIdentity ? hit.PlacedCell.PlacementTileZ : parsedTileZ;
+            var band = hit.PlacedCell.HasPlacementIdentity ? hit.PlacedCell.PlacementBand : parsedBand;
 
             Quad sourceQuad;
             if (!TryFindQuadById(quadId, out sourceQuad))
@@ -2213,7 +5727,7 @@ namespace PillarsAbove
                 return;
             }
 
-            hit.PlacementCellKey = BuildUnifiedCellKey(targetQuad.Id, targetTileX, targetTileZ, targetBand);
+            SetPlacementIdentity(ref hit, targetQuad.Id, targetTileX, targetTileZ, targetBand);
             hit.HasPlacementCell = TryBuildUnifiedCellCorners(
                 targetQuad,
                 targetTileX,
@@ -2221,6 +5735,7 @@ namespace PillarsAbove
                 targetBand,
                 BandOverlapsWaterSurface(targetBand),
                 out hit.PlacementCellCorners);
+            hit.PlacementSurfaceNormal = ResolvePlacedExpansionSurfaceNormal(hit);
         }
 
         private void ResolveWaterPlacementCell(ref GridSurfaceHit hit)
@@ -2234,8 +5749,9 @@ namespace PillarsAbove
             }
 
             var band = GetWaterAdjacentBandIndex();
-            hit.PlacementCellKey = BuildUnifiedCellKey(sourceQuad.Id, tileX, tileZ, band);
+            SetPlacementIdentity(ref hit, sourceQuad.Id, tileX, tileZ, band);
             hit.HasPlacementCell = TryBuildUnifiedCellCorners(sourceQuad, tileX, tileZ, band, true, out hit.PlacementCellCorners);
+            hit.PlacementSurfaceNormal = hit.Normal;
         }
 
         private void ResolvePillarPlacementCell(ref GridSurfaceHit hit)
@@ -2259,8 +5775,192 @@ namespace PillarsAbove
                 return;
             }
 
-            hit.PlacementCellKey = BuildUnifiedCellKey(adjacentWaterQuad.Id, 0, 0, band);
+            SetPlacementIdentity(ref hit, adjacentWaterQuad.Id, 0, 0, band);
             hit.HasPlacementCell = TryBuildUnifiedCellCorners(adjacentWaterQuad, 0, 0, band, BandOverlapsWaterSurface(band), out hit.PlacementCellCorners);
+            hit.PlacementSurfaceNormal = hit.Normal;
+        }
+
+        private static void SetPlacementIdentity(ref GridSurfaceHit hit, int quadId, int tileX, int tileZ, int band)
+        {
+            hit.HasPlacementIdentity = true;
+            hit.PlacementQuadId = quadId;
+            hit.PlacementTileX = tileX;
+            hit.PlacementTileZ = tileZ;
+            hit.PlacementBand = band;
+            hit.PlacementCellKey = null;
+        }
+
+        private static string GetPlacementCellKey(ref GridSurfaceHit hit)
+        {
+            if (string.IsNullOrEmpty(hit.PlacementCellKey) && hit.HasPlacementIdentity)
+            {
+                hit.PlacementCellKey = BuildUnifiedCellKey(
+                    hit.PlacementQuadId,
+                    hit.PlacementTileX,
+                    hit.PlacementTileZ,
+                    hit.PlacementBand);
+            }
+
+            return hit.PlacementCellKey;
+        }
+
+        private Vector3 ResolvePlacedExpansionSurfaceNormal(GridSurfaceHit hit)
+        {
+            if (hit.PlacedCell == null)
+            {
+                return hit.Normal;
+            }
+
+            var inherited = hit.PlacedCell.PrimarySurfaceNormal;
+            if (inherited.sqrMagnitude < 0.000001f)
+            {
+                inherited = hit.Normal;
+            }
+
+            if (hit.MeshQuadIndex >= 2 && hit.MeshQuadIndex <= 5)
+            {
+                if (hit.PlacementCellCorners != null && hit.PlacementCellCorners.Length == 8 &&
+                    TryFindMatchingUnifiedFaceIndex(
+                        hit.PlacedCell.WorldCorners,
+                        hit.MeshQuadIndex,
+                        hit.PlacementCellCorners,
+                        out var sharedTargetFaceIndex) &&
+                    TryFindBestUnifiedCellFaceIndexExcept(
+                        hit.PlacementCellCorners,
+                        inherited,
+                        sharedTargetFaceIndex,
+                        out var targetPrimaryFaceIndex))
+                {
+                    return CalculateUnifiedCellFaceNormal(hit.PlacementCellCorners, targetPrimaryFaceIndex);
+                }
+
+                return inherited.normalized;
+            }
+
+            return hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : inherited.normalized;
+        }
+
+        private static bool TryFindBestUnifiedCellFaceIndex(Vector3[] cellCorners, Vector3 normal, out int faceIndex)
+        {
+            faceIndex = -1;
+            if (cellCorners == null || cellCorners.Length != 8 || normal.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            var normalized = normal.normalized;
+            var bestDot = 0.15f;
+            for (var index = 0; index < UnifiedCellFaceCornerIndices.Length; index++)
+            {
+                var candidateNormal = CalculateUnifiedCellFaceNormal(cellCorners, index);
+                var dot = Vector3.Dot(candidateNormal, normalized);
+                if (dot > bestDot)
+                {
+                    bestDot = dot;
+                    faceIndex = index;
+                }
+            }
+
+            return faceIndex >= 0;
+        }
+
+        private bool TryFindBestUnifiedCellFaceIndexExcept(Vector3[] cellCorners, Vector3 normal, int excludedFaceIndex, out int faceIndex)
+        {
+            faceIndex = -1;
+            if (cellCorners == null || cellCorners.Length != 8 || normal.sqrMagnitude < 0.000001f)
+            {
+                return false;
+            }
+
+            var normalized = normal.normalized;
+            var bestDot = -2f;
+            for (var index = 0; index < UnifiedCellFaceCornerIndices.Length; index++)
+            {
+                if (index == excludedFaceIndex)
+                {
+                    continue;
+                }
+                if (IsUnifiedFaceOccupiedByPlacedCell(cellCorners, index))
+                {
+                    continue;
+                }
+
+                var candidateNormal = CalculateUnifiedCellFaceNormal(cellCorners, index);
+                var dot = Vector3.Dot(candidateNormal, normalized);
+                if (dot > bestDot)
+                {
+                    bestDot = dot;
+                    faceIndex = index;
+                }
+            }
+
+            return faceIndex >= 0;
+        }
+
+        private bool IsUnifiedFaceOccupiedByPlacedCell(Vector3[] cellCorners, int faceIndex)
+        {
+            if (cellCorners == null || cellCorners.Length != 8)
+            {
+                return false;
+            }
+
+            var key = UnifiedFaceKey(cellCorners, faceIndex);
+            foreach (var entry in placedCellSurfaces)
+            {
+                var surface = entry.Value;
+                var placedCorners = surface != null ? surface.WorldCorners : null;
+                if (placedCorners == null || placedCorners.Length != 8)
+                {
+                    continue;
+                }
+
+                for (var placedFaceIndex = 0; placedFaceIndex < UnifiedCellFaceCornerIndices.Length; placedFaceIndex++)
+                {
+                    if (UnifiedFaceKey(placedCorners, placedFaceIndex) == key)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryFindMatchingUnifiedFaceIndex(Vector3[] sourceCorners, int sourceFaceIndex, Vector3[] targetCorners, out int targetFaceIndex)
+        {
+            targetFaceIndex = -1;
+            if (sourceCorners == null || sourceCorners.Length != 8 ||
+                targetCorners == null || targetCorners.Length != 8 ||
+                sourceFaceIndex < 0 || sourceFaceIndex >= UnifiedCellFaceCornerIndices.Length)
+            {
+                return false;
+            }
+
+            var sourceKey = UnifiedFaceKey(sourceCorners, sourceFaceIndex);
+            for (var faceIndex = 0; faceIndex < UnifiedCellFaceCornerIndices.Length; faceIndex++)
+            {
+                if (UnifiedFaceKey(targetCorners, faceIndex) == sourceKey)
+                {
+                    targetFaceIndex = faceIndex;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string UnifiedFaceKey(Vector3[] corners, int faceIndex)
+        {
+            var indices = UnifiedCellFaceCornerIndices[faceIndex];
+            var parts = new string[4];
+            for (var index = 0; index < 4; index++)
+            {
+                var point = corners[indices[index]];
+                parts[index] = point.x.ToString("F3") + "," + point.y.ToString("F3") + "," + point.z.ToString("F3");
+            }
+
+            Array.Sort(parts);
+            return parts[0] + "|" + parts[1] + "|" + parts[2] + "|" + parts[3];
         }
 
         private bool TryResolveWaterOutputQuad(int outputQuadIndex, out Quad sourceQuad, out int tileX, out int tileZ)
@@ -2363,13 +6063,65 @@ namespace PillarsAbove
                 return false;
             }
 
-            var parts = key.Split(':');
-            return parts.Length == 5 &&
-                   string.Equals(parts[0], "grid-cell", StringComparison.Ordinal) &&
-                   int.TryParse(parts[1], out quadId) &&
-                   int.TryParse(parts[2], out tileX) &&
-                   int.TryParse(parts[3], out tileZ) &&
-                   int.TryParse(parts[4], out band);
+            const string prefix = "grid-cell:";
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var index = prefix.Length;
+            return TryReadKeyInt(key, ref index, out quadId) &&
+                   TryConsumeKeySeparator(key, ref index) &&
+                   TryReadKeyInt(key, ref index, out tileX) &&
+                   TryConsumeKeySeparator(key, ref index) &&
+                   TryReadKeyInt(key, ref index, out tileZ) &&
+                   TryConsumeKeySeparator(key, ref index) &&
+                   TryReadKeyInt(key, ref index, out band) &&
+                   index == key.Length;
+        }
+
+        private static bool TryConsumeKeySeparator(string key, ref int index)
+        {
+            if (index >= key.Length || key[index] != ':')
+            {
+                return false;
+            }
+
+            index++;
+            return true;
+        }
+
+        private static bool TryReadKeyInt(string key, ref int index, out int value)
+        {
+            value = 0;
+            if (index >= key.Length)
+            {
+                return false;
+            }
+
+            var sign = 1;
+            if (key[index] == '-')
+            {
+                sign = -1;
+                index++;
+            }
+
+            var found = false;
+            while (index < key.Length)
+            {
+                var c = key[index];
+                if (c < '0' || c > '9')
+                {
+                    break;
+                }
+
+                found = true;
+                value = value * 10 + c - '0';
+                index++;
+            }
+
+            value *= sign;
+            return found;
         }
 
         private int GetWaterAdjacentBandIndex()
@@ -2501,46 +6253,221 @@ namespace PillarsAbove
         private void PlaceCell(GridSurfaceHit hit)
         {
             EnsurePlacementRoot();
-            if (hit.PlacedCell != null && !hit.HasPlacementCell)
-            {
-                return;
-            }
-
+            ClearActiveCellOutlineCache();
             var isBuilding = placementMode == PlacementMode.Building;
             var material = isBuilding ? GetBuildingPlacementMaterial() : GetTerrainPlacementMaterial();
-            var placementKey = hit.HasPlacementCell ? hit.PlacementCellKey : hit.Key;
+            var placementKey = hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
             RemoveCellByKey(placementKey);
 
-            var mesh = hit.HasPlacementCell
-                ? BuildPlacedCellMesh(hit.PlacementCellCorners, isBuilding ? "Placed Building Grid Cell" : "Placed Terrain Grid Cell")
-                : BuildPlacedCellMesh(
+            var placedCellCorners = hit.HasPlacementCell
+                ? hit.PlacementCellCorners
+                : BuildExtrudedPlacementCellCorners(
                     hit.Corners,
                     hit.Normal,
                     placementSurfaceOffset,
-                    CalculateAdjacentCellDepth(hit.Corners) * placementDepthScale,
-                    isBuilding ? "Placed Building Cell Fill" : "Placed Terrain Cell Fill");
+                    CalculateAdjacentCellDepth(hit.Corners) * placementDepthScale);
 
-            var placed = new GameObject(
-                isBuilding ? "Placed Building Cell Fill" : "Placed Terrain Cell Fill",
-                typeof(MeshFilter),
-                typeof(MeshRenderer),
-                typeof(MeshCollider),
-                typeof(GeneratedPlacedCellSurface));
+            GameObject placed;
+            if (isBuilding)
+            {
+                placed = new GameObject("Placed Building Cell", typeof(GeneratedPlacedCellSurface));
+            }
+            else
+            {
+                var mesh = hit.HasPlacementCell
+                    ? BuildPlacedCellMesh(hit.PlacementCellCorners, "Placed Terrain Grid Cell")
+                    : BuildPlacedCellMesh(
+                        hit.Corners,
+                        hit.Normal,
+                        placementSurfaceOffset,
+                        CalculateAdjacentCellDepth(hit.Corners) * placementDepthScale,
+                        "Placed Terrain Cell Fill");
+
+                placed = new GameObject(
+                    "Placed Terrain Cell Fill",
+                    typeof(MeshFilter),
+                    typeof(MeshRenderer),
+                    typeof(MeshCollider),
+                    typeof(GeneratedPlacedCellSurface));
+                placed.GetComponent<MeshFilter>().sharedMesh = mesh;
+                var terrainRenderer = placed.GetComponent<MeshRenderer>();
+                terrainRenderer.sharedMaterial = material;
+                terrainRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                terrainRenderer.receiveShadows = true;
+                var terrainCollider = placed.GetComponent<MeshCollider>();
+                terrainCollider.sharedMesh = mesh;
+                terrainCollider.enabled = false;
+            }
             placed.transform.SetParent(placementRoot, false);
-            placed.GetComponent<MeshFilter>().sharedMesh = mesh;
-            var placedRenderer = placed.GetComponent<MeshRenderer>();
-            placedRenderer.sharedMaterial = material;
-            placedRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
-            placedRenderer.receiveShadows = true;
-            placed.GetComponent<MeshCollider>().sharedMesh = mesh;
-            placed.GetComponent<GeneratedPlacedCellSurface>().Initialize(this, placementKey);
+            var primarySurfaceNormal = ResolvePlacementSurfaceNormal(hit);
+            var placedSurface = placed.GetComponent<GeneratedPlacedCellSurface>();
+            placedSurface.Initialize(this, placementKey, primarySurfaceNormal, placedCellCorners);
+            if (hit.HasPlacementIdentity)
+            {
+                placedSurface.SetPlacementIdentity(
+                    hit.PlacementQuadId,
+                    hit.PlacementTileX,
+                    hit.PlacementTileZ,
+                    hit.PlacementBand);
+            }
             placedCells[placementKey] = placed;
+            placedCellSurfaces[placementKey] = placedSurface;
+
+            SpawnV2TileVisual(placed, placedCellCorners, material, placementKey, primarySurfaceNormal);
+        }
+
+        private static Vector3 ResolvePlacementSurfaceNormal(GridSurfaceHit hit)
+        {
+            var normal = hit.PlacementSurfaceNormal.sqrMagnitude > 0.000001f
+                ? hit.PlacementSurfaceNormal.normalized
+                : hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : Vector3.zero;
+            if (!hit.HasPlacementCell || hit.PlacementCellCorners == null || hit.PlacementCellCorners.Length != 8 || normal == Vector3.zero)
+            {
+                return normal;
+            }
+
+            var bestNormal = normal;
+            var bestDot = 0.15f;
+            for (var faceIndex = 0; faceIndex < UnifiedCellFaceCornerIndices.Length; faceIndex++)
+            {
+                var faceNormal = CalculateUnifiedCellFaceNormal(hit.PlacementCellCorners, faceIndex);
+                var dot = Vector3.Dot(faceNormal, normal);
+                if (dot > bestDot)
+                {
+                    bestDot = dot;
+                    bestNormal = faceNormal;
+                }
+            }
+
+            return bestNormal;
+        }
+
+        private static Vector3 CalculateUnifiedCellFaceNormal(Vector3[] cellCorners, int faceIndex)
+        {
+            var indices = UnifiedCellFaceCornerIndices[faceIndex];
+            var a = cellCorners[indices[0]];
+            var b = cellCorners[indices[1]];
+            var d = cellCorners[indices[3]];
+            var normal = Vector3.Cross(b - a, d - a);
+            if (normal.sqrMagnitude < 0.000001f)
+            {
+                return Vector3.up;
+            }
+
+            normal.Normalize();
+            var faceCenter = (cellCorners[indices[0]] + cellCorners[indices[1]] + cellCorners[indices[2]] + cellCorners[indices[3]]) * 0.25f;
+            var cellCenter = Vector3.zero;
+            for (var index = 0; index < cellCorners.Length; index++)
+            {
+                cellCenter += cellCorners[index];
+            }
+            cellCenter /= cellCorners.Length;
+            return Vector3.Dot(normal, faceCenter - cellCenter) >= 0f ? normal : -normal;
+        }
+
+        private bool SpawnV2TileVisual(GameObject placed, Vector3[] cellCorners, Material material, string cellKey, Vector3 primarySurfaceNormal)
+        {
+#if UNITY_EDITOR
+            var useSurfacePlanes = editorTestUseSurfacePlanesForNextBuildingVisual;
+            editorTestUseSurfacePlanesForNextBuildingVisual = false;
+#else
+            const bool useSurfacePlanes = false;
+#endif
+            var tile = BuildingTiles.BuildingTileV2Placement.SpawnDeformedTile(
+                placed.transform,
+                cellCorners,
+                material,
+                "Building Tile Detail",
+                cellKey,
+                primarySurfaceNormal,
+                useSurfacePlanes);
+            return tile != null;
         }
 
         private void RemoveCell(GridSurfaceHit hit)
         {
-            var key = hit.PlacedCell != null ? hit.PlacedCell.PlacementKey : hit.HasPlacementCell ? hit.PlacementCellKey : hit.Key;
+            if (hit.PlacedCell == null && hit.IsPillar && TryRemoveInitialPillarCell(hit))
+            {
+                return;
+            }
+
+            var key = hit.PlacedCell != null ? hit.PlacedCell.PlacementKey : hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
             RemoveCellByKey(key);
+        }
+
+        private bool TryRemoveInitialPillarCell(GridSurfaceHit hit)
+        {
+            if (!TryGetPillarBuildingTileKey(hit.MeshQuadIndex, out var key))
+            {
+                return false;
+            }
+
+            if (!removedPillarBuildingTileCells.Add(key))
+            {
+                return false;
+            }
+
+            pillarBuildingTileContextDirty = true;
+            if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
+            {
+                DestroyRuntimeObject(cell);
+            }
+            visiblePillarBuildingTileCells.Remove(key);
+            visiblePillarBuildingTileCellSignatures.Remove(key);
+            pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+            RebuildPillarColliderMesh();
+            hasPillarVisibilityCameraState = false;
+            UpdateVisiblePillarCells();
+            ClearActiveCellOutlineCache();
+            return true;
+        }
+
+        private void RebuildPillarColliderMesh()
+        {
+            if (pillarSurfaceObject == null)
+            {
+                return;
+            }
+
+            var oldMesh = pillarMesh;
+            pillarMesh = BuildExtrudedPillarMesh();
+            var collider = pillarSurfaceObject.GetComponent<MeshCollider>();
+            if (collider != null)
+            {
+                collider.sharedMesh = pillarMesh;
+            }
+
+            if (oldMesh != null && oldMesh != pillarVisibleMesh)
+            {
+                DestroyRuntimeObject(oldMesh);
+            }
+        }
+
+        private bool TryGetPillarBuildingTileKey(int meshQuadIndex, out string key)
+        {
+            key = string.Empty;
+            var sideQuadCount = seamEdges.Count * pillarVerticalBands;
+            if (meshQuadIndex >= 0 && meshQuadIndex < sideQuadCount)
+            {
+                var edgeIndex = meshQuadIndex / pillarVerticalBands;
+                var band = meshQuadIndex % pillarVerticalBands;
+                if (edgeIndex < 0 || edgeIndex >= seamEdgePillarQuadIndices.Count)
+                {
+                    return false;
+                }
+
+                key = BuildPillarSolidCellKey(seamEdgePillarQuadIndices[edgeIndex], band);
+                return true;
+            }
+
+            var topIndex = meshQuadIndex - sideQuadCount;
+            if (topIndex >= 0 && topIndex < PillarQuads.Count)
+            {
+                key = BuildPillarSolidCellKey(topIndex, pillarVerticalBands - 1);
+                return true;
+            }
+
+            return false;
         }
 
         private void RemoveCellByKey(string key)
@@ -2551,13 +6478,235 @@ namespace PillarsAbove
                 return;
             }
 
+            ClearActiveCellOutlineCache();
+            InvalidateBuildingVisualBatchForAnimation();
+            BuildingTiles.BuildingTileV2Placement.RemoveCell(key);
             placedCells.Remove(key);
+            placedCellSurfaces.Remove(key);
+            ScheduleBuildingVisualBatchRebuild();
             var meshFilter = existing.GetComponent<MeshFilter>();
+            var mesh = meshFilter != null ? meshFilter.sharedMesh : null;
+            var collider = existing.GetComponent<Collider>();
+            if (collider != null)
+            {
+                collider.enabled = false;
+            }
+            var renderer = existing.GetComponent<MeshRenderer>();
+            if (renderer != null)
+            {
+                renderer.enabled = false;
+            }
+            if (Application.isPlaying)
+            {
+                StartCoroutine(DestroyPlacedCellAfterAnimation(existing, mesh));
+                return;
+            }
+
             if (meshFilter != null)
             {
-                DestroyRuntimeObject(meshFilter.sharedMesh);
+                DestroyRuntimeObject(mesh);
             }
             DestroyRuntimeObject(existing);
+        }
+
+        private IEnumerator DestroyPlacedCellAfterAnimation(GameObject placed, Mesh mesh)
+        {
+            yield return new WaitForSeconds(BuildingTiles.BuildingTileV2Placement.RemoveAnimationDuration);
+            DestroyRuntimeObject(mesh);
+            DestroyRuntimeObject(placed);
+        }
+
+        private void ScheduleBuildingVisualBatchRebuild()
+        {
+            InvalidateBuildingVisualBatchForAnimation();
+
+            if (buildingVisualBatchCoroutine != null)
+            {
+                StopCoroutine(buildingVisualBatchCoroutine);
+                buildingVisualBatchCoroutine = null;
+            }
+            if (Application.isPlaying)
+            {
+                buildingVisualBatchCoroutine = StartCoroutine(RebuildBuildingVisualBatchAfterAnimation());
+            }
+            else
+            {
+                RebuildBuildingVisualBatch();
+            }
+        }
+
+        private void InvalidateBuildingVisualBatchForAnimation()
+        {
+            HideGeneratedBuildingFillRenderers();
+            SetIndividualBuildingVisualRenderersEnabled(true);
+            if (combinedBuildingVisualObject != null)
+            {
+                combinedBuildingVisualObject.SetActive(false);
+            }
+        }
+
+        private IEnumerator RebuildBuildingVisualBatchAfterAnimation()
+        {
+            yield return new WaitForSeconds(BuildingTiles.BuildingTileV2Placement.RemoveAnimationDuration);
+            buildingVisualBatchCoroutine = null;
+            RebuildBuildingVisualBatch();
+        }
+
+        private void RebuildBuildingVisualBatch()
+        {
+            HideGeneratedBuildingFillRenderers();
+            if (placementRoot == null || placedCells.Count == 0)
+            {
+                DestroyRuntimeObject(combinedBuildingVisualMesh);
+                combinedBuildingVisualMesh = null;
+                if (combinedBuildingVisualObject != null)
+                {
+                    combinedBuildingVisualObject.SetActive(false);
+                }
+                return;
+            }
+
+            var combines = new List<CombineInstance>();
+            foreach (var entry in placedCells)
+            {
+                var placed = entry.Value;
+                if (placed == null)
+                {
+                    continue;
+                }
+
+                var detail = placed.transform.Find("Building Tile Detail");
+                if (detail == null)
+                {
+                    continue;
+                }
+
+                var filters = detail.GetComponentsInChildren<MeshFilter>(true);
+                for (var index = 0; index < filters.Length; index++)
+                {
+                    var filter = filters[index];
+                    var mesh = filter != null ? filter.sharedMesh : null;
+                    if (mesh == null || mesh.vertexCount == 0)
+                    {
+                        continue;
+                    }
+
+                    if (filter.GetComponentInParent<MissingBuildingTileDiagnostic>() != null)
+                    {
+                        continue;
+                    }
+
+                    var renderer = filter.GetComponent<MeshRenderer>();
+                    if (renderer == null)
+                    {
+                        continue;
+                    }
+
+                    combines.Add(new CombineInstance
+                    {
+                        mesh = mesh,
+                        transform = placementRoot.worldToLocalMatrix * filter.transform.localToWorldMatrix
+                    });
+                }
+            }
+
+            DestroyRuntimeObject(combinedBuildingVisualMesh);
+            combinedBuildingVisualMesh = null;
+            if (combines.Count == 0)
+            {
+                if (combinedBuildingVisualObject != null)
+                {
+                    combinedBuildingVisualObject.SetActive(false);
+                }
+                return;
+            }
+
+            if (combinedBuildingVisualObject == null)
+            {
+                combinedBuildingVisualObject = new GameObject("Batched Authored Building Tiles", typeof(MeshFilter), typeof(MeshRenderer));
+                combinedBuildingVisualObject.transform.SetParent(placementRoot, false);
+            }
+
+            combinedBuildingVisualMesh = new Mesh
+            {
+                name = "Batched Authored Building Tiles",
+                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
+            };
+            combinedBuildingVisualMesh.CombineMeshes(combines.ToArray(), true, true, false);
+            combinedBuildingVisualMesh.RecalculateBounds();
+
+            var meshFilter = combinedBuildingVisualObject.GetComponent<MeshFilter>();
+            meshFilter.sharedMesh = combinedBuildingVisualMesh;
+            var meshRenderer = combinedBuildingVisualObject.GetComponent<MeshRenderer>();
+            meshRenderer.sharedMaterial = GetBuildingPlacementMaterial();
+            meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            meshRenderer.receiveShadows = false;
+            combinedBuildingVisualObject.SetActive(true);
+            SetIndividualBuildingVisualRenderersEnabled(false);
+        }
+
+        private void SetIndividualBuildingVisualRenderersEnabled(bool enabled)
+        {
+            foreach (var entry in placedCells)
+            {
+                var placed = entry.Value;
+                if (placed == null)
+                {
+                    continue;
+                }
+
+                var detail = placed.transform.Find("Building Tile Detail");
+                if (detail == null)
+                {
+                    continue;
+                }
+
+                var renderers = detail.GetComponentsInChildren<MeshRenderer>(true);
+                for (var index = 0; index < renderers.Length; index++)
+                {
+                    if (renderers[index] != null)
+                    {
+                        if (!enabled && renderers[index].GetComponentInParent<MissingBuildingTileDiagnostic>() != null)
+                        {
+                            continue;
+                        }
+
+                        renderers[index].enabled = enabled;
+                    }
+                }
+            }
+        }
+
+        private void HideGeneratedBuildingFillRenderers()
+        {
+            if (placementRoot == null)
+            {
+                if (generatedRoot == null)
+                {
+                    return;
+                }
+
+                var existing = generatedRoot.Find("Runtime Placed Cells");
+                if (existing == null)
+                {
+                    return;
+                }
+
+                placementRoot = existing;
+            }
+
+            var renderers = placementRoot.GetComponentsInChildren<MeshRenderer>(true);
+            for (var index = 0; index < renderers.Length; index++)
+            {
+                var renderer = renderers[index];
+                if (renderer == null ||
+                    !renderer.gameObject.name.StartsWith("Placed Building", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                renderer.enabled = false;
+            }
         }
 
         private void ClearRuntimePlacements()
@@ -2577,11 +6726,25 @@ namespace PillarsAbove
                 DestroyRuntimeObject(entry.Value);
             }
             placedCells.Clear();
+            placedCellSurfaces.Clear();
+            if (buildingVisualBatchCoroutine != null)
+            {
+                StopCoroutine(buildingVisualBatchCoroutine);
+                buildingVisualBatchCoroutine = null;
+            }
+            DestroyRuntimeObject(combinedBuildingVisualMesh);
+            combinedBuildingVisualMesh = null;
+            if (combinedBuildingVisualObject != null)
+            {
+                DestroyRuntimeObject(combinedBuildingVisualObject);
+                combinedBuildingVisualObject = null;
+            }
             if (placementRoot != null)
             {
                 DestroyRuntimeObject(placementRoot.gameObject);
                 placementRoot = null;
             }
+            BuildingTiles.BuildingTileV2Placement.ClearPlacementState();
         }
 
         private void EnsurePlacementRoot()
@@ -2617,6 +6780,40 @@ namespace PillarsAbove
             return buildingPlacementMaterial;
         }
 
+        private Material GetOccupiedTileVisualMaterial()
+        {
+            if (occupiedTileVisualMaterial == null)
+            {
+                occupiedTileVisualMaterial = CreateUnlitOpaqueMaterial("Runtime Occupied Tile Visual", occupiedTileVisualColor);
+            }
+            return occupiedTileVisualMaterial;
+        }
+
+        private static Material CreateUnlitOpaqueMaterial(string materialName, Color color)
+        {
+            color.a = 1f;
+            var shader = Shader.Find("Universal Render Pipeline/Unlit") ??
+                         Shader.Find("Unlit/Color") ??
+                         Shader.Find("Standard");
+            var material = new Material(shader) { name = materialName, color = color };
+            material.SetColor("_Color", color);
+            material.SetColor("_BaseColor", color);
+            material.SetColor("_EmissionColor", color);
+            material.SetFloat("_Surface", 0f);
+            material.SetFloat("_Blend", 0f);
+            material.SetFloat("_AlphaClip", 0f);
+            material.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
+            material.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.Zero);
+            material.SetFloat("_ZWrite", 1f);
+            material.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
+            material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            material.DisableKeyword("_ALPHATEST_ON");
+            material.DisableKeyword("_ALPHABLEND_ON");
+            material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            material.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Geometry;
+            return material;
+        }
+
         private static void ConfigureOpaquePlacementMaterial(Material material, Color color)
         {
             if (material == null)
@@ -2634,7 +6831,7 @@ namespace PillarsAbove
             material.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
             material.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.Zero);
             material.SetFloat("_ZWrite", 1f);
-            material.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Back);
+            material.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
             material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
             material.DisableKeyword("_ALPHATEST_ON");
             material.DisableKeyword("_ALPHABLEND_ON");
@@ -2658,27 +6855,33 @@ namespace PillarsAbove
             return count > 0 ? Mathf.Max(0.05f, total / count) : 0.5f;
         }
 
+        private static Vector3[] BuildExtrudedPlacementCellCorners(Vector3[] corners, Vector3 normal, float surfaceOffset, float depth)
+        {
+            var cellCorners = new Vector3[8];
+            var safeNormal = normal.sqrMagnitude > 0.000001f ? normal.normalized : Vector3.forward;
+            var backOffset = safeNormal * Mathf.Max(0.001f, surfaceOffset);
+            var frontOffset = safeNormal * (Mathf.Max(0.001f, surfaceOffset) + Mathf.Max(0.01f, depth));
+            for (var index = 0; index < 4; index++)
+            {
+                cellCorners[index] = corners[index] + backOffset;
+                cellCorners[index + 4] = corners[index] + frontOffset;
+            }
+            return cellCorners;
+        }
+
         private Mesh BuildPlacedCellMesh(Vector3[] corners, Vector3 normal, float surfaceOffset, float depth, string meshName)
         {
             var mesh = new Mesh { name = meshName };
-            var backOffset = normal * Mathf.Max(0.001f, surfaceOffset);
-            var frontOffset = normal * (Mathf.Max(0.001f, surfaceOffset) + Mathf.Max(0.01f, depth));
-            var back = new Vector3[4];
-            var front = new Vector3[4];
-            for (var index = 0; index < 4; index++)
-            {
-                back[index] = corners[index] + backOffset;
-                front[index] = corners[index] + frontOffset;
-            }
+            var cellCorners = BuildExtrudedPlacementCellCorners(corners, normal, surfaceOffset, depth);
 
             var vertices = new Vector3[24];
             var triangles = new int[36];
-            WritePlacedFace(vertices, triangles, 0, back[0], back[1], back[2], back[3]);
-            WritePlacedFace(vertices, triangles, 1, front[0], front[3], front[2], front[1]);
-            WritePlacedFace(vertices, triangles, 2, back[0], front[0], front[1], back[1]);
-            WritePlacedFace(vertices, triangles, 3, back[1], front[1], front[2], back[2]);
-            WritePlacedFace(vertices, triangles, 4, back[2], front[2], front[3], back[3]);
-            WritePlacedFace(vertices, triangles, 5, back[3], front[3], front[0], back[0]);
+            WritePlacedFace(vertices, triangles, 0, cellCorners[0], cellCorners[1], cellCorners[2], cellCorners[3]);
+            WritePlacedFace(vertices, triangles, 1, cellCorners[4], cellCorners[7], cellCorners[6], cellCorners[5]);
+            WritePlacedFace(vertices, triangles, 2, cellCorners[0], cellCorners[4], cellCorners[5], cellCorners[1]);
+            WritePlacedFace(vertices, triangles, 3, cellCorners[1], cellCorners[5], cellCorners[6], cellCorners[2]);
+            WritePlacedFace(vertices, triangles, 4, cellCorners[2], cellCorners[6], cellCorners[7], cellCorners[3]);
+            WritePlacedFace(vertices, triangles, 5, cellCorners[3], cellCorners[7], cellCorners[4], cellCorners[0]);
             mesh.vertices = vertices;
             mesh.triangles = triangles;
             mesh.RecalculateNormals();
@@ -2720,6 +6923,526 @@ namespace PillarsAbove
             triangles[triangleBase + 5] = vertexBase + 3;
         }
 
+#if UNITY_EDITOR
+        public GameObject EditorTestPlaceUnifiedCell(Vector3[] cellCorners, Vector3 primarySurfaceNormal, string placementKey, bool useSurfacePlanes = true)
+        {
+            placementMode = PlacementMode.Building;
+            editorTestUseSurfacePlanesForNextBuildingVisual = useSurfacePlanes;
+            var normal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.forward;
+            var hit = new GridSurfaceHit
+            {
+                Normal = normal,
+                PlacementSurfaceNormal = normal,
+                Key = placementKey,
+                HasPlacementCell = true,
+                PlacementCellKey = placementKey,
+                PlacementCellCorners = cellCorners != null ? (Vector3[])cellCorners.Clone() : null
+            };
+
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var placed);
+            return placed;
+        }
+
+        public GameObject EditorTestPlaceSurfaceCell(Vector3[] surfaceCorners, Vector3 primarySurfaceNormal, string placementKey)
+        {
+            placementMode = PlacementMode.Building;
+            var normal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.forward;
+            var hit = new GridSurfaceHit
+            {
+                Normal = normal,
+                PlacementSurfaceNormal = normal,
+                Corners = surfaceCorners != null ? (Vector3[])surfaceCorners.Clone() : null,
+                Key = placementKey,
+                HasPlacementCell = false
+            };
+
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var placed);
+            return placed;
+        }
+
+        public GameObject EditorTestPlaceFromWorldRay(Ray ray, out string placementKey, out int meshQuadIndex)
+        {
+            placementMode = PlacementMode.Building;
+            placementKey = string.Empty;
+            meshQuadIndex = -1;
+            Physics.SyncTransforms();
+            GridSurfaceHit hit;
+            if (!TryGetGridHitFromRay(ray, out hit))
+            {
+                return null;
+            }
+
+            placementKey = hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
+            meshQuadIndex = hit.MeshQuadIndex;
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var placed);
+            return placed;
+        }
+
+        public Vector3 EditorTestResolvePlacedExpansionNormal(GameObject placed, int meshQuadIndex, Vector3 hitNormal)
+        {
+            var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
+            var hit = new GridSurfaceHit
+            {
+                PlacedCell = surface,
+                MeshQuadIndex = meshQuadIndex,
+                Normal = hitNormal.sqrMagnitude > 0.000001f ? hitNormal.normalized : Vector3.zero
+            };
+            return ResolvePlacedExpansionSurfaceNormal(hit);
+        }
+
+        public GameObject EditorTestPlaceFromPlacedCellFace(
+            GameObject placed,
+            int meshFaceIndex,
+            Vector3[] targetCellCorners,
+            string placementKey)
+        {
+            placementMode = PlacementMode.Building;
+            var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
+            if (surface == null)
+            {
+                throw new InvalidOperationException("Missing placed surface for expansion placement test.");
+            }
+
+            var faceNormal = CalculateUnifiedCellFaceNormal(surface.WorldCorners, meshFaceIndex);
+            var hit = new GridSurfaceHit
+            {
+                PlacedCell = surface,
+                MeshQuadIndex = meshFaceIndex,
+                Normal = faceNormal,
+                PlacementSurfaceNormal = ResolvePlacedExpansionSurfaceNormal(new GridSurfaceHit
+                {
+                    PlacedCell = surface,
+                    MeshQuadIndex = meshFaceIndex,
+                    Normal = faceNormal
+                }),
+                Key = placementKey,
+                HasPlacementCell = true,
+                PlacementCellKey = placementKey,
+                PlacementCellCorners = targetCellCorners != null ? (Vector3[])targetCellCorners.Clone() : null
+            };
+
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var result);
+            return result;
+        }
+
+        public GameObject EditorTestPlaceUnifiedCellByIdentity(
+            int quadIndex,
+            int tileX,
+            int tileZ,
+            int band,
+            Vector3 primarySurfaceNormal,
+            out string placementKey,
+            out Vector3[] cellCorners)
+        {
+            placementMode = PlacementMode.Building;
+            placementKey = string.Empty;
+            cellCorners = null;
+            if (quadIndex < 0 || quadIndex >= Quads.Count)
+            {
+                return null;
+            }
+
+            var quad = Quads[quadIndex];
+            if (!TryBuildUnifiedCellCorners(quad, tileX, tileZ, band, BandOverlapsWaterSurface(band), out cellCorners))
+            {
+                return null;
+            }
+
+            var normal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.forward;
+            var hit = new GridSurfaceHit
+            {
+                Normal = normal,
+                PlacementSurfaceNormal = normal,
+                Key = BuildUnifiedCellKey(quad.Id, tileX, tileZ, band),
+                HasPlacementCell = true,
+                PlacementCellCorners = (Vector3[])cellCorners.Clone()
+            };
+            SetPlacementIdentity(ref hit, quad.Id, tileX, tileZ, band);
+            placementKey = GetPlacementCellKey(ref hit);
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var placed);
+            return placed;
+        }
+
+        public int EditorTestQuadCount => Quads.Count;
+
+        public int EditorTestVerticalBandCount => pillarVerticalBands;
+
+        public bool EditorTestTryBuildUnifiedCellCorners(
+            int quadIndex,
+            int tileX,
+            int tileZ,
+            int band,
+            out Vector3[] cellCorners)
+        {
+            cellCorners = null;
+            if (quadIndex < 0 || quadIndex >= Quads.Count)
+            {
+                return false;
+            }
+
+            return TryBuildUnifiedCellCorners(
+                Quads[quadIndex],
+                tileX,
+                tileZ,
+                band,
+                BandOverlapsWaterSurface(band),
+                out cellCorners);
+        }
+
+        public int EditorTestFindAdjacentQuadIndex(int quadIndex, int edgeIndex)
+        {
+            if (quadIndex < 0 || quadIndex >= Quads.Count || edgeIndex < 0 || edgeIndex > 3)
+            {
+                return -1;
+            }
+
+            var tileX = 0;
+            var tileZ = 0;
+            return TryFindAdjacentQuadAcrossEdge(Quads[quadIndex], edgeIndex, out var adjacentQuad, ref tileX, ref tileZ)
+                ? Quads.IndexOf(adjacentQuad)
+                : -1;
+        }
+
+        public GameObject EditorTestPlaceResolvedFromPlacedCellFace(
+            GameObject placed,
+            int meshFaceIndex,
+            string fallbackKey,
+            out string placementKey,
+            out Vector3[] resolvedCellCorners,
+            out Vector3 resolvedSurfaceNormal)
+        {
+            placementMode = PlacementMode.Building;
+            placementKey = string.Empty;
+            resolvedCellCorners = null;
+            resolvedSurfaceNormal = Vector3.zero;
+            var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
+            if (surface == null)
+            {
+                return null;
+            }
+
+            var faceNormal = CalculateUnifiedCellFaceNormal(surface.WorldCorners, meshFaceIndex);
+            var hit = new GridSurfaceHit
+            {
+                PlacedCell = surface,
+                MeshQuadIndex = meshFaceIndex,
+                Normal = faceNormal,
+                PlacementSurfaceNormal = surface.PrimarySurfaceNormal,
+                Key = fallbackKey
+            };
+            ResolvePlacedPlacementCell(ref hit);
+            if (!hit.HasPlacementCell || hit.PlacementCellCorners == null)
+            {
+                return null;
+            }
+
+            placementKey = GetPlacementCellKey(ref hit);
+            resolvedCellCorners = (Vector3[])hit.PlacementCellCorners.Clone();
+            resolvedSurfaceNormal = hit.PlacementSurfaceNormal;
+            PlaceCell(hit);
+            placedCells.TryGetValue(placementKey, out var result);
+            return result;
+        }
+
+        public int EditorTestBestPrimaryFaceIndex(GameObject placed)
+        {
+            var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
+            if (surface == null)
+            {
+                return -1;
+            }
+
+            return TryFindBestUnifiedCellFaceIndex(surface.WorldCorners, surface.PrimarySurfaceNormal, out var faceIndex)
+                ? faceIndex
+                : -1;
+        }
+
+        public int EditorTestActiveCellOutlineBuildCount => editorTestActiveCellOutlineBuildCount;
+        public int EditorTestActiveCellOutlineVertexCount => activeCellOutlineMesh != null ? activeCellOutlineMesh.vertexCount : 0;
+        public int EditorTestPillarRenderVertexCount
+        {
+            get
+            {
+                var filter = pillarSurfaceObject != null ? pillarSurfaceObject.GetComponent<MeshFilter>() : null;
+                return filter != null && filter.sharedMesh != null ? filter.sharedMesh.vertexCount : 0;
+            }
+        }
+        public int EditorTestPillarColliderVertexCount
+        {
+            get
+            {
+                var collider = pillarSurfaceObject != null ? pillarSurfaceObject.GetComponent<MeshCollider>() : null;
+                return collider != null && collider.sharedMesh != null ? collider.sharedMesh.vertexCount : 0;
+            }
+        }
+        public int EditorTestPillarBuildingTileCellCount => pillarBuildingTileCellCount;
+        public string EditorTestFirstPillarBuildingTilePrefabName
+        {
+            get
+            {
+                foreach (var entry in visiblePillarBuildingTileCells)
+                {
+                    var root = entry.Value != null ? entry.Value.transform : null;
+                    if (root == null)
+                    {
+                        continue;
+                    }
+
+                    for (var childIndex = 0; childIndex < root.childCount; childIndex++)
+                    {
+                        var childName = root.GetChild(childIndex).name;
+                        var marker = childName.IndexOf(" V31_", StringComparison.Ordinal);
+                        if (marker < 0)
+                        {
+                            continue;
+                        }
+
+                        var start = marker + 1;
+                        var rotation = childName.IndexOf(" r", start, StringComparison.Ordinal);
+                        return rotation > start ? childName.Substring(start, rotation - start) : childName.Substring(start);
+                    }
+                }
+
+                return string.Empty;
+            }
+        }
+
+        public int EditorTestFirstPillarBuildingTileChildCount
+        {
+            get
+            {
+                foreach (var entry in visiblePillarBuildingTileCells)
+                {
+                    var root = entry.Value != null ? entry.Value.transform : null;
+                    if (root == null)
+                    {
+                        continue;
+                    }
+
+                    return root.childCount;
+                }
+
+                return 0;
+            }
+        }
+
+        public void EditorTestUpdateVisiblePillarCells()
+        {
+            hasPillarVisibilityCameraState = false;
+            UpdateVisiblePillarCells();
+        }
+
+        public void EditorTestResetActiveCellOutlineBuildCount()
+        {
+            editorTestActiveCellOutlineBuildCount = 0;
+            ClearActiveCellOutlineCache();
+            DestroyActiveCellOutlineVisual();
+        }
+
+        public void EditorTestShowActiveCellOutlineForPlacedCell(GameObject placed, int meshFaceIndex, int repeatCount)
+        {
+            var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
+            var collider = placed != null ? placed.GetComponent<Collider>() : null;
+            var meshFilter = placed != null ? placed.GetComponent<MeshFilter>() : null;
+            var mesh = meshFilter != null ? meshFilter.sharedMesh : null;
+            if (surface == null || collider == null || mesh == null)
+            {
+                throw new InvalidOperationException("Missing placed cell test surface.");
+            }
+            if (meshFaceIndex < 0 || meshFaceIndex >= PlacedCellFaceVertexIndices.GetLength(0))
+            {
+                throw new InvalidOperationException("Invalid placed cell face index " + meshFaceIndex + ".");
+            }
+
+            var vertices = mesh.vertices;
+            var corners = new Vector3[4];
+            for (var corner = 0; corner < 4; corner++)
+            {
+                corners[corner] = collider.transform.TransformPoint(vertices[PlacedCellFaceVertexIndices[meshFaceIndex, corner]]);
+            }
+
+            var normal = Vector3.Cross(corners[1] - corners[0], corners[2] - corners[0]);
+            normal = normal.sqrMagnitude > 0.000001f ? normal.normalized : Vector3.forward;
+            var hit = new GridSurfaceHit
+            {
+                Collider = collider,
+                MeshQuadIndex = meshFaceIndex,
+                PlacedCell = surface,
+                Corners = corners,
+                Normal = normal,
+                PlacementSurfaceNormal = surface.PrimarySurfaceNormal,
+                Key = surface.PlacementKey + ":face:" + meshFaceIndex
+            };
+            ResolveUnifiedPlacementCell(ref hit);
+            for (var index = 0; index < repeatCount; index++)
+            {
+                ShowActiveCellOutline(hit);
+            }
+        }
+
+        public bool EditorTestRaycastPlacedCells(Ray ray, out string placementKey, out int faceIndex)
+        {
+            placementKey = string.Empty;
+            faceIndex = -1;
+            if (!TryRaycastPlacedCells(ray, out var hit, out _))
+            {
+                return false;
+            }
+
+            placementKey = hit.PlacedCell != null ? hit.PlacedCell.PlacementKey : string.Empty;
+            faceIndex = hit.MeshQuadIndex;
+            return hit.PlacedCell != null;
+        }
+
+        public int EditorTestRaycastPlacedCellsRepeated(Ray ray, int repeatCount)
+        {
+            var hitCount = 0;
+            for (var index = 0; index < repeatCount; index++)
+            {
+                GridSurfaceHit hit;
+                float distance;
+                if (TryRaycastPlacedCells(ray, out hit, out distance) && hit.PlacedCell != null)
+                {
+                    hitCount++;
+                }
+            }
+
+            return hitCount;
+        }
+
+        public int EditorTestRaycastAndShowPlacedOutlineRepeated(Ray ray, int repeatCount)
+        {
+            var hitCount = 0;
+            for (var index = 0; index < repeatCount; index++)
+            {
+                GridSurfaceHit hit;
+                float distance;
+                if (!TryRaycastPlacedCells(ray, out hit, out distance) || hit.PlacedCell == null)
+                {
+                    continue;
+                }
+
+                ShowActiveCellOutline(hit);
+                hitCount++;
+            }
+
+            return hitCount;
+        }
+
+        public long EditorTestMeasurePlacedHoverAllocatedBytes(Ray ray, int repeatCount, out int hitCount)
+        {
+            EditorTestRaycastAndShowPlacedOutlineRepeated(ray, 1);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            hitCount = EditorTestRaycastAndShowPlacedOutlineRepeated(ray, repeatCount);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        public void EditorTestRebuildBuildingVisualBatch()
+        {
+            RebuildBuildingVisualBatch();
+        }
+
+        public void EditorTestInvalidateBuildingVisualBatchForAnimation()
+        {
+            InvalidateBuildingVisualBatchForAnimation();
+        }
+
+        public int EditorTestEnabledAuthoredTileRendererCount()
+        {
+            var count = 0;
+            foreach (var entry in placedCells)
+            {
+                var placed = entry.Value;
+                var detail = placed != null ? placed.transform.Find("Building Tile Detail") : null;
+                if (detail == null)
+                {
+                    continue;
+                }
+
+                var renderers = detail.GetComponentsInChildren<MeshRenderer>(true);
+                for (var index = 0; index < renderers.Length; index++)
+                {
+                    if (renderers[index] != null && renderers[index].enabled)
+                    {
+                        count++;
+                    }
+                }
+            }
+
+            return count;
+        }
+
+        public int EditorTestEnabledBatchedBuildingRendererCount()
+        {
+            var renderer = combinedBuildingVisualObject != null
+                ? combinedBuildingVisualObject.GetComponent<MeshRenderer>()
+                : null;
+            return renderer != null && renderer.enabled && combinedBuildingVisualObject.activeSelf ? 1 : 0;
+        }
+
+        public int EditorTestAuthoredTileSourceVertexCount()
+        {
+            var count = 0;
+            foreach (var entry in placedCells)
+            {
+                var placed = entry.Value;
+                var detail = placed != null ? placed.transform.Find("Building Tile Detail") : null;
+                if (detail == null)
+                {
+                    continue;
+                }
+
+                var filters = detail.GetComponentsInChildren<MeshFilter>(true);
+                for (var index = 0; index < filters.Length; index++)
+                {
+                    var mesh = filters[index] != null ? filters[index].sharedMesh : null;
+                    if (mesh != null)
+                    {
+                        count += mesh.vertexCount;
+                    }
+                }
+            }
+
+            return count;
+        }
+
+        public int EditorTestBatchedBuildingVertexCount()
+        {
+            return combinedBuildingVisualMesh != null ? combinedBuildingVisualMesh.vertexCount : 0;
+        }
+
+        public bool EditorTestRemoveCellByKey(string key)
+        {
+            if (!placedCells.ContainsKey(key))
+            {
+                return false;
+            }
+
+            RemoveCellByKey(key);
+            return true;
+        }
+
+        public bool EditorTestRemoveInitialPillarCellFromWorldRay(Ray ray, out int beforeCount, out int afterCount)
+        {
+            beforeCount = removedPillarBuildingTileCells.Count;
+            afterCount = removedPillarBuildingTileCells.Count;
+            GridSurfaceHit hit;
+            if (!TryGetGridHitFromRay(ray, out hit) || !hit.IsPillar || hit.PlacedCell != null)
+            {
+                return false;
+            }
+
+            var removed = TryRemoveInitialPillarCell(hit);
+            afterCount = removedPillarBuildingTileCells.Count;
+            return removed;
+        }
+#endif
+
         private struct GridSurfaceHit
         {
             public Collider Collider;
@@ -2728,9 +7451,16 @@ namespace PillarsAbove
             public GeneratedPlacedCellSurface PlacedCell;
             public Vector3[] Corners;
             public Vector3 Normal;
+            public Vector3 PlacementSurfaceNormal;
+            public Vector3 Point;
             public string Key;
             public bool HasPlacementCell;
             public string PlacementCellKey;
+            public bool HasPlacementIdentity;
+            public int PlacementQuadId;
+            public int PlacementTileX;
+            public int PlacementTileZ;
+            public int PlacementBand;
             public Vector3[] PlacementCellCorners;
         }
 
@@ -3417,6 +8147,18 @@ namespace PillarsAbove
             float minimumWaterEdgeRatio;
             float maximumWaterEdgeRatio;
             CalculateWaterEdgeRatioRange(out minimumWaterEdgeRatio, out maximumWaterEdgeRatio);
+            float minimumWaterWorldEdge;
+            float maximumWaterWorldEdge;
+            float minimumWaterAreaRatio;
+            float maximumWaterAreaRatio;
+            CalculateWaterWorldCellSizeRange(
+                out minimumWaterWorldEdge,
+                out maximumWaterWorldEdge,
+                out minimumWaterAreaRatio,
+                out maximumWaterAreaRatio);
+            float minimumPillarSideRatio;
+            float maximumPillarSideRatio;
+            CalculatePillarSideCellRatioRange(out minimumPillarSideRatio, out maximumPillarSideRatio);
 
             Debug.Log("Boolean Townscaper grid valid: quads=" + Quads.Count +
                       ", pillar=" + PillarQuads.Count +
@@ -3441,6 +8183,9 @@ namespace PillarsAbove
                       ", boundaryCornersBelow60=" + acuteBoundaryCount +
                       ", acuteBoundaryDetails=" + acuteBoundaryDetails +
                       ", waterEdgeRatio=" + minimumWaterEdgeRatio.ToString("F3") + ".." + maximumWaterEdgeRatio.ToString("F3") +
+                      ", waterWorldEdge=" + minimumWaterWorldEdge.ToString("F3") + ".." + maximumWaterWorldEdge.ToString("F3") +
+                      ", waterAreaRatio=" + minimumWaterAreaRatio.ToString("F3") + ".." + maximumWaterAreaRatio.ToString("F3") +
+                      ", pillarSideCellRatio=" + minimumPillarSideRatio.ToString("F3") + ".." + maximumPillarSideRatio.ToString("F3") +
                       ", dissolvedRhombi=" + gridData.DissolvedRhombusCount +
                       ", remainingTriangles=" + gridData.RemainingTriangleCount +
                       ", verticalBands=" + pillarVerticalBands +
@@ -3479,6 +8224,92 @@ namespace PillarsAbove
                 minimumRatio = Mathf.Min(minimumRatio, ratio);
                 maximumRatio = Mathf.Max(maximumRatio, ratio);
             }
+        }
+
+        private void CalculateWaterWorldCellSizeRange(
+            out float minimumEdge,
+            out float maximumEdge,
+            out float minimumAreaRatio,
+            out float maximumAreaRatio)
+        {
+            minimumEdge = float.MaxValue;
+            maximumEdge = 0f;
+            minimumAreaRatio = 1f;
+            maximumAreaRatio = 1f;
+            var areas = new List<float>(waterQuads.Count);
+            for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
+            {
+                var quad = waterQuads[quadIndex];
+                var points = new Vector3[4];
+                for (var corner = 0; corner < 4; corner++)
+                {
+                    points[corner] = MapPlanarVertex(Vertices[quad.GetVertex(corner)], quad.Centroid.x, waterHeight);
+                }
+
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    var length = Vector3.Distance(points[edge], points[(edge + 1) % 4]);
+                    if (length > 0.0001f)
+                    {
+                        minimumEdge = Mathf.Min(minimumEdge, length);
+                        maximumEdge = Mathf.Max(maximumEdge, length);
+                    }
+                }
+
+                var area = QuadArea(points);
+                if (area > 0.0001f)
+                {
+                    areas.Add(area);
+                }
+            }
+
+            if (minimumEdge == float.MaxValue)
+            {
+                minimumEdge = 0f;
+            }
+            if (areas.Count == 0)
+            {
+                minimumAreaRatio = 0f;
+                maximumAreaRatio = 0f;
+                return;
+            }
+
+            areas.Sort();
+            var medianArea = areas[areas.Count / 2];
+            minimumAreaRatio = areas[0] / Mathf.Max(0.0001f, medianArea);
+            maximumAreaRatio = areas[areas.Count - 1] / Mathf.Max(0.0001f, medianArea);
+        }
+
+        private void CalculatePillarSideCellRatioRange(out float minimumRatio, out float maximumRatio)
+        {
+            minimumRatio = 1f;
+            maximumRatio = 0f;
+            if (seamEdges.Count == 0 || pillarVerticalBands <= 0)
+            {
+                minimumRatio = 0f;
+                return;
+            }
+
+            var bandHeight = EffectivePillarHeight / pillarVerticalBands;
+            for (var edgeIndex = 0; edgeIndex < seamEdges.Count; edgeIndex++)
+            {
+                var edge = seamEdges[edgeIndex];
+                var width = Vector3.Distance(MapWaterVertex(Vertices[edge.x]), MapWaterVertex(Vertices[edge.y]));
+                if (width <= 0.0001f || bandHeight <= 0.0001f)
+                {
+                    continue;
+                }
+
+                var ratio = Mathf.Min(width, bandHeight) / Mathf.Max(width, bandHeight);
+                minimumRatio = Mathf.Min(minimumRatio, ratio);
+                maximumRatio = Mathf.Max(maximumRatio, ratio);
+            }
+        }
+
+        private static float QuadArea(Vector3[] points)
+        {
+            return Vector3.Cross(points[1] - points[0], points[2] - points[0]).magnitude * 0.5f +
+                   Vector3.Cross(points[2] - points[0], points[3] - points[0]).magnitude * 0.5f;
         }
 
         private void CalculateWaterAngleRange(out float minimumAngle, out float maximumAngle)
@@ -3748,6 +8579,7 @@ namespace PillarsAbove
             material.SetFloat("_WetSmoothness", 0.46f);
             material.SetFloat("_WetFadeDistance", 1.8f);
             material.SetFloat("_WaterEdgeSink", WaterGridGenerator.PillarWaterEdgeSink);
+            material.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
             return material;
         }
 
@@ -3791,6 +8623,7 @@ namespace PillarsAbove
             material.SetFloat("_AnchorBottomToDynamicWater", 0f);
             material.SetFloat("_DynamicWaterAnchorRange", 0.08f);
             material.SetFloat("_DynamicWaterAnchorOffset", 0.006f);
+            material.SetFloat("_ZTest", (float)UnityEngine.Rendering.CompareFunction.LessEqual);
             material.SetFloat("_Alpha", color.a);
             material.SetFloat("_HighlightRadius", 0f);
             material.SetFloat("_HighlightFadeWidth", 0.01f);
@@ -3844,11 +8677,46 @@ namespace PillarsAbove
     {
         public PillarGridGenerator Generator { get; private set; }
         public string PlacementKey { get; private set; }
+        public Vector3 PrimarySurfaceNormal { get; private set; }
+        public Vector3[] WorldCorners { get; private set; }
+        public Bounds WorldBounds { get; private set; }
+        public bool HasPlacementIdentity { get; private set; }
+        public int PlacementQuadId { get; private set; }
+        public int PlacementTileX { get; private set; }
+        public int PlacementTileZ { get; private set; }
+        public int PlacementBand { get; private set; }
 
-        public void Initialize(PillarGridGenerator owner, string placementKey)
+        public void Initialize(PillarGridGenerator owner, string placementKey, Vector3 primarySurfaceNormal, Vector3[] worldCorners)
         {
             Generator = owner;
             PlacementKey = placementKey;
+            PrimarySurfaceNormal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.zero;
+            WorldCorners = worldCorners != null ? (Vector3[])worldCorners.Clone() : null;
+            WorldBounds = CalculateBounds(WorldCorners);
+        }
+
+        public void SetPlacementIdentity(int quadId, int tileX, int tileZ, int band)
+        {
+            HasPlacementIdentity = true;
+            PlacementQuadId = quadId;
+            PlacementTileX = tileX;
+            PlacementTileZ = tileZ;
+            PlacementBand = band;
+        }
+
+        private static Bounds CalculateBounds(Vector3[] corners)
+        {
+            if (corners == null || corners.Length == 0)
+            {
+                return new Bounds(Vector3.zero, Vector3.zero);
+            }
+
+            var bounds = new Bounds(corners[0], Vector3.zero);
+            for (var index = 1; index < corners.Length; index++)
+            {
+                bounds.Encapsulate(corners[index]);
+            }
+            return bounds;
         }
     }
 }

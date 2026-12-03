@@ -19,6 +19,7 @@ Shader "PillarsAbove/GridHighlight"
         _AnchorBottomToDynamicWater ("Anchor Bottom To Dynamic Water", Float) = 0
         _DynamicWaterAnchorRange ("Dynamic Water Anchor Range", Float) = 0.08
         _DynamicWaterAnchorOffset ("Dynamic Water Anchor Offset", Float) = 0.006
+        _ZTest ("Z Test", Float) = 4
 
         _WaveAmplitude ("Wave Amplitude", Float) = 0.22
         _WaveSpeed ("Wave Speed", Float) = 0.72
@@ -36,6 +37,7 @@ Shader "PillarsAbove/GridHighlight"
         LOD 100
         Blend SrcAlpha OneMinusSrcAlpha
         ZWrite Off
+        ZTest [_ZTest]
         Cull Off
 
         Pass

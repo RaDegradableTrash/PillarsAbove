@@ -9,20 +9,21 @@ namespace PillarsAbove
         internal const float InteractiveRippleDisplacement = 0.65f;
         internal const float InteractiveRippleNormalStrength = 1f;
         internal const float PillarWaterEdgeSink = 0.04f;
+        private const int MaximumShoreSegmentCount = 128;
 
         [SerializeField] private Color waterColor = new Color(0.08f, 0.42f, 0.62f, 1f);
-        [SerializeField] private Color waterGridColor = new Color(0.04f, 0.16f, 0.24f, 1f);
+        [SerializeField] private Color waterGridColor = new Color(0.04f, 0.16f, 0.24f, 0.36f);
         [SerializeField, Min(0.001f)] private float waterGridLineWidth = 0.016f;
-        [SerializeField] private Color hoverGridColor = new Color(1f, 1f, 1f, 0.45f);
+        [SerializeField] private Color hoverGridColor = new Color(1f, 1f, 1f, 0.34f);
         [SerializeField, Min(0.001f)] private float hoverGridLineWidth = 0.012f;
-        [SerializeField, Min(0f)] private float hoverGridYOffset = 0.006f;
+        [SerializeField, Min(0f)] private float hoverGridYOffset = 0.045f;
         [SerializeField, Min(0.05f)] private float hoverRevealRadius = 0.8f;
         [SerializeField, Min(0.01f)] private float hoverFadeWidth = 1.9f;
         [SerializeField, Min(1f)] private float hoverRaycastDistance = 1000f;
-        [SerializeField, Min(0f)] private float waveAmplitude = 0.22f;
-        [SerializeField, Min(0.01f)] private float waveSpeed = 0.72f;
-        [SerializeField, Min(0.1f)] private float primaryWaveLength = 7.5f;
-        [SerializeField, Min(0.1f)] private float secondaryWaveLength = 3.2f;
+        [SerializeField, Min(0f)] private float waveAmplitude = 0.24f;
+        [SerializeField, Min(0.01f)] private float waveSpeed = 1.04f;
+        [SerializeField, Min(0.1f)] private float primaryWaveLength = 8.6f;
+        [SerializeField, Min(0.1f)] private float secondaryWaveLength = 3.7f;
         [SerializeField, Range(0f, 1f)] private float gerstnerSteepness = 0.48f;
         [SerializeField, Range(0f, 1f)] private float realtimeShadowStrength = 0.82f;
 
@@ -40,6 +41,21 @@ namespace PillarsAbove
         private Mesh hoverGridMesh;
         private GameObject waterSprayTrigger;
         private ShallowWaterSimulation shallowWaterSimulation;
+        private readonly Vector4[] shoreSegments = new Vector4[MaximumShoreSegmentCount];
+        private int cachedShoreSegmentCount;
+        private Vector2 cachedShoreCenter;
+        private float cachedShoreRadius = 1f;
+        private Vector4 cachedWaterUvMin;
+        private Vector4 cachedWaterUvSize = new Vector4(1f, 1f, 0f, 0f);
+        private bool materialBindingsDirty = true;
+#if UNITY_EDITOR
+        public int EditorTestFullMaterialRefreshCount { get; private set; }
+        public void EditorTestResetMaterialRefreshCount() => EditorTestFullMaterialRefreshCount = 0;
+#endif
+        private float cachedDynamicWaterLevel = float.NaN;
+        private RenderTexture cachedSimulationTexture;
+        private Material boundPillarSurfaceMaterial;
+        private Material boundPillarHighlightMaterial;
 
         public TownscaperGridData GenerateGlobalTownscaperGrid(
             int nodesPerRing,
@@ -93,6 +109,9 @@ namespace PillarsAbove
             waterSurface.GetComponent<MeshFilter>().sharedMesh = waterMesh;
             waterSurface.GetComponent<MeshCollider>().sharedMesh = waterMesh;
             waterSurface.GetComponent<GeneratedGridClickSurface>().Initialize(pillarGrid, false);
+            CacheWaterUvBounds();
+            CacheWaterShoreSegments();
+            materialBindingsDirty = true;
             if (waterMaterial == null)
             {
                 waterMaterial = CreateWaterEffectsMaterial("Generated Organic Water Effects");
@@ -109,7 +128,7 @@ namespace PillarsAbove
             waterGridMesh = pillarGrid.BuildWaterGridLineMesh(
                 WaterQuads,
                 waterGridLineWidth,
-                0.012f,
+                0.045f,
                 "Organic Water Grid Lines");
             pillarGrid.ValidateWaterGridLineCoverage(waterGridMesh);
             waterGridLines.GetComponent<MeshFilter>().sharedMesh = waterGridMesh;
@@ -149,23 +168,54 @@ namespace PillarsAbove
 
         private void Update()
         {
-            RefreshHoverGridMaterial();
+            RefreshSimulationTextureBindings();
         }
 
         public void RefreshHoverGridMaterial()
         {
+            if (!materialBindingsDirty)
+            {
+                RefreshSimulationTextureBindings();
+                return;
+            }
+
             ConfigureWaterSurfaceMaterial(waterMaterial);
             ConfigureWaterLineMaterial(waterGridMaterial);
             ConfigureWaterHighlightMaterial();
+            materialBindingsDirty = false;
+#if UNITY_EDITOR
+                EditorTestFullMaterialRefreshCount++;
+#endif
+            RefreshSimulationTextureBindings(true);
         }
 
         public void RefreshDynamicWaterBindings(Material pillarSurfaceMaterial, Material pillarHighlightMaterial, float waterLevel)
         {
-            ConfigureWaterSurfaceMaterial(waterMaterial);
-            ConfigureWaterLineMaterial(waterGridMaterial);
-            ConfigureWaterHighlightMaterial();
-            ConfigurePillarSurfaceWater(pillarSurfaceMaterial, waterLevel);
-            ConfigurePillarHighlightClip(pillarHighlightMaterial, waterLevel);
+            if (boundPillarSurfaceMaterial != pillarSurfaceMaterial || boundPillarHighlightMaterial != pillarHighlightMaterial)
+            {
+                boundPillarSurfaceMaterial = pillarSurfaceMaterial;
+                boundPillarHighlightMaterial = pillarHighlightMaterial;
+                materialBindingsDirty = true;
+            }
+
+            var waterLevelChanged = float.IsNaN(cachedDynamicWaterLevel) || Mathf.Abs(cachedDynamicWaterLevel - waterLevel) > 0.0001f;
+            if (materialBindingsDirty || waterLevelChanged)
+            {
+                cachedDynamicWaterLevel = waterLevel;
+                ConfigureWaterSurfaceMaterial(waterMaterial);
+                ConfigureWaterLineMaterial(waterGridMaterial);
+                ConfigureWaterHighlightMaterial();
+                ConfigurePillarSurfaceWater(pillarSurfaceMaterial, waterLevel);
+                ConfigurePillarHighlightClip(pillarHighlightMaterial, waterLevel);
+                materialBindingsDirty = false;
+#if UNITY_EDITOR
+                EditorTestFullMaterialRefreshCount++;
+#endif
+                RefreshSimulationTextureBindings(true);
+                return;
+            }
+
+            RefreshSimulationTextureBindings();
         }
 
         public void ConfigurePillarHighlightClip(Material material, float waterLevel)
@@ -243,7 +293,11 @@ namespace PillarsAbove
                 return;
             }
 
-            ConfigureWaterHighlightMaterial();
+            if (materialBindingsDirty)
+            {
+                ConfigureWaterHighlightMaterial();
+            }
+            RefreshSimulationTextureBindings();
             PillarGridGenerator.SetHighlightMaterial(
                 hoverGridMaterial,
                 center,
@@ -286,7 +340,7 @@ namespace PillarsAbove
                 material.SetFloat("_PrimaryWaveLength", primaryWaveLength);
                 material.SetFloat("_SecondaryWaveLength", secondaryWaveLength);
                 material.SetFloat("_GerstnerSteepness", gerstnerSteepness);
-                material.SetFloat("_MicroRippleStrength", 0.24f);
+                material.SetFloat("_MicroRippleStrength", 0.34f);
                 material.SetFloat("_ShoreFoamDistance", 1.6f);
                 material.SetFloat("_ShoreFoamStrength", 0.95f);
                 material.SetFloat("_CrestFoamThreshold", 0.64f);
@@ -294,6 +348,7 @@ namespace PillarsAbove
                 material.SetFloat("_CrestFoamStrength", 0.62f);
                 material.SetFloat("_FoamScale", 0.62f);
                 material.SetFloat("_FoamDrift", 0.5f);
+                ApplyWaterReflectionAndRingParameters(material);
                 material.SetFloat("_Smoothness", 96f);
                 material.SetFloat("_SunGlitterStrength", 0.5f);
                 material.SetFloat("_ReflectionStrength", 0.42f);
@@ -312,6 +367,8 @@ namespace PillarsAbove
         {
             if (material == null) return;
             ApplyWaveParameters(material);
+            ApplyWaterReflectionAndRingParameters(material);
+            ApplyWaterShoreSegments(material);
             material.SetFloat("_Displacement", InteractiveRippleDisplacement);
             material.SetFloat("_NormalStrength", InteractiveRippleNormalStrength);
             material.SetFloat("_ShadowStrength", realtimeShadowStrength);
@@ -319,6 +376,33 @@ namespace PillarsAbove
             if (shallowWaterSimulation != null && shallowWaterSimulation.CurrentSimulationTexture != null)
             {
                 material.SetTexture("_SimulationTex", shallowWaterSimulation.CurrentSimulationTexture);
+            }
+        }
+
+        private static void ApplyWaterReflectionAndRingParameters(Material material)
+        {
+            material.SetColor("_CloudReflectionColor", new Color(0.78f, 0.89f, 0.91f, 1f));
+            material.SetFloat("_CloudReflectionStrength", 0.98f);
+            material.SetFloat("_CloudReflectionScale", 0.011f);
+            material.SetFloat("_CloudReflectionDrift", 0.32f);
+            material.SetFloat("_ShoreRingDistance", 7.5f);
+            material.SetFloat("_ShoreRingStrength", 0.48f);
+            material.SetFloat("_ShoreRingCount", 1.35f);
+            material.SetFloat("_ShoreRingSpread", 0.88f);
+        }
+
+        private void ApplyWaterShoreSegments(Material material)
+        {
+            if (material == null || pillarGrid == null)
+            {
+                return;
+            }
+
+            material.SetFloat("_ShoreSegmentCount", cachedShoreSegmentCount);
+            material.SetVector("_ShoreCenterRadius", new Vector4(cachedShoreCenter.x, cachedShoreCenter.y, cachedShoreRadius, 0f));
+            if (cachedShoreSegmentCount > 0)
+            {
+                material.SetVectorArray("_ShoreSegments", shoreSegments);
             }
         }
 
@@ -339,6 +423,7 @@ namespace PillarsAbove
             material.SetFloat("_AnchorBottomToDynamicWater", 0f);
             material.SetFloat("_Displacement", InteractiveRippleDisplacement);
             material.SetFloat("_NormalStrength", InteractiveRippleNormalStrength);
+            material.SetFloat("_ZTest", (float)UnityEngine.Rendering.CompareFunction.Always);
             ApplyWaterUvBounds(material);
             if (shallowWaterSimulation != null && shallowWaterSimulation.CurrentSimulationTexture != null)
             {
@@ -364,33 +449,75 @@ namespace PillarsAbove
 
         private void ApplyWaterUvBounds(Material material)
         {
+            if (material == null)
+            {
+                return;
+            }
+
+            material.SetVector("_WaterUvMin", cachedWaterUvMin);
+            material.SetVector("_WaterUvSize", cachedWaterUvSize);
+        }
+
+        private void CacheWaterUvBounds()
+        {
+            cachedWaterUvMin = Vector4.zero;
+            cachedWaterUvSize = new Vector4(1f, 1f, 0f, 0f);
             if (waterSurface == null || waterMesh == null)
             {
                 return;
             }
 
             var bounds = waterMesh.bounds;
-            var corners = new[]
+            var minX = float.PositiveInfinity;
+            var maxX = float.NegativeInfinity;
+            var minZ = float.PositiveInfinity;
+            var maxZ = float.NegativeInfinity;
+            for (var corner = 0; corner < 4; corner++)
             {
-                waterSurface.transform.TransformPoint(new Vector3(bounds.min.x, bounds.center.y, bounds.min.z)),
-                waterSurface.transform.TransformPoint(new Vector3(bounds.min.x, bounds.center.y, bounds.max.z)),
-                waterSurface.transform.TransformPoint(new Vector3(bounds.max.x, bounds.center.y, bounds.min.z)),
-                waterSurface.transform.TransformPoint(new Vector3(bounds.max.x, bounds.center.y, bounds.max.z))
-            };
-            var minX = corners[0].x;
-            var maxX = corners[0].x;
-            var minZ = corners[0].z;
-            var maxZ = corners[0].z;
-            for (var corner = 1; corner < corners.Length; corner++)
-            {
-                minX = Mathf.Min(minX, corners[corner].x);
-                maxX = Mathf.Max(maxX, corners[corner].x);
-                minZ = Mathf.Min(minZ, corners[corner].z);
-                maxZ = Mathf.Max(maxZ, corners[corner].z);
+                var x = (corner & 1) == 0 ? bounds.min.x : bounds.max.x;
+                var z = (corner & 2) == 0 ? bounds.min.z : bounds.max.z;
+                var world = waterSurface.transform.TransformPoint(new Vector3(x, bounds.center.y, z));
+                minX = Mathf.Min(minX, world.x);
+                maxX = Mathf.Max(maxX, world.x);
+                minZ = Mathf.Min(minZ, world.z);
+                maxZ = Mathf.Max(maxZ, world.z);
             }
 
-            material.SetVector("_WaterUvMin", new Vector4(minX, minZ, 0f, 0f));
-            material.SetVector("_WaterUvSize", new Vector4(Mathf.Max(0.001f, maxX - minX), Mathf.Max(0.001f, maxZ - minZ), 0f, 0f));
+            cachedWaterUvMin = new Vector4(minX, minZ, 0f, 0f);
+            cachedWaterUvSize = new Vector4(Mathf.Max(0.001f, maxX - minX), Mathf.Max(0.001f, maxZ - minZ), 0f, 0f);
+        }
+
+        private void CacheWaterShoreSegments()
+        {
+            cachedShoreCenter = Vector2.zero;
+            cachedShoreRadius = 1f;
+            cachedShoreSegmentCount = pillarGrid != null
+                ? pillarGrid.FillWaterShoreSegments(shoreSegments, out cachedShoreCenter, out cachedShoreRadius)
+                : 0;
+        }
+
+        private void RefreshSimulationTextureBindings(bool force = false)
+        {
+            var texture = shallowWaterSimulation != null ? shallowWaterSimulation.CurrentSimulationTexture : null;
+            if (!force && texture == cachedSimulationTexture)
+            {
+                return;
+            }
+
+            cachedSimulationTexture = texture;
+            ApplySimulationTexture(waterMaterial, texture);
+            ApplySimulationTexture(waterGridMaterial, texture);
+            ApplySimulationTexture(hoverGridMaterial, texture);
+            ApplySimulationTexture(boundPillarSurfaceMaterial, texture);
+            ApplySimulationTexture(boundPillarHighlightMaterial, texture);
+        }
+
+        private static void ApplySimulationTexture(Material material, Texture texture)
+        {
+            if (material != null && texture != null)
+            {
+                material.SetTexture("_SimulationTex", texture);
+            }
         }
 
         private void CreateSprayTrigger(PillarGridGenerator pillarGrid)

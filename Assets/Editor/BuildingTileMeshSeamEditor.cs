@@ -45,11 +45,37 @@ public sealed class BuildingTileMeshSeamEditor : Editor
             if (GUILayout.Button("Add Handle To Selected Face")) AddHandle(definition, Faces[selectedFace]);
             if (GUILayout.Button("Validate Pair Counts")) ValidatePairCounts(definition);
         }
+
+        EditorGUILayout.Space();
+        EditorGUILayout.LabelField("Open Faces (click to toggle)", EditorStyles.boldLabel);
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            for (var i = 0; i < Faces.Length; i++)
+            {
+                var face = Faces[i];
+                var isOpen = (definition.CanonicalOpenFaces & face) != 0;
+                var previous = GUI.backgroundColor;
+                GUI.backgroundColor = isOpen ? new Color(0.3f, 1f, 0.3f) : new Color(1f, 0.3f, 0.3f);
+                if (GUILayout.Button(FaceButtonLabel(face, isOpen), EditorStyles.miniButtonMid))
+                {
+                    Undo.RecordObject(definition, "Toggle tile open face");
+                    ApplyOpenFaces(definition, definition.CanonicalOpenFaces ^ face);
+                }
+                GUI.backgroundColor = previous;
+            }
+        }
+        if (GUILayout.Button("Auto-detect Open Faces from Geometry", GUILayout.Height(24f)))
+        {
+            AutoDetectOpenFaces(definition);
+        }
     }
 
     private void OnSceneGUI()
     {
         var definition = (BuildingTileDefinition)target;
+
+        DrawOpenFaceGizmos(definition);
+
         var profile = definition.MeshSeams.Find(Faces[selectedFace]);
         if (profile == null || profile.Anchors.Count == 0) return;
 
@@ -88,6 +114,63 @@ public sealed class BuildingTileMeshSeamEditor : Editor
             return;
         }
         foreach (var definition in definitions) InitializeFromMeshBounds(definition);
+    }
+
+    [MenuItem("Tools/Pillars Above/Mesh Seams/Auto-detect Open Faces on Selected Tiles")]
+    private static void AutoDetectOnSelection()
+    {
+        var definitions = Selection.GetFiltered<BuildingTileDefinition>(
+            SelectionMode.Deep | SelectionMode.DeepAssets | SelectionMode.Editable);
+        if (definitions.Length == 0)
+        {
+            Debug.LogWarning("Select one or more Building Tile prefab roots first.");
+            return;
+        }
+        foreach (var definition in definitions) AutoDetectOpenFaces(definition);
+        AssetDatabase.SaveAssets();
+    }
+
+    private static void DrawOpenFaceGizmos(BuildingTileDefinition definition)
+    {
+        if (!TryGetRootBounds(definition, out var bounds)) return;
+        for (var i = 0; i < Faces.Length; i++)
+        {
+            var face = Faces[i];
+            var isOpen = (definition.CanonicalOpenFaces & face) != 0;
+            var corners = BuildingTileMeshDeformer.BoundsFaceCorners(bounds, face);
+            var world = new Vector3[corners.Count];
+            for (var k = 0; k < corners.Count; k++) world[k] = definition.transform.TransformPoint(corners[k]);
+            var fill = isOpen ? new Color(0.3f, 1f, 0.35f, 0.16f) : new Color(1f, 0.3f, 0.3f, 0.20f);
+            Handles.DrawSolidRectangleWithOutline(world, fill, new Color(1f, 1f, 1f, 0.3f));
+        }
+    }
+
+    private static string FaceButtonLabel(TileFace face, bool isOpen)
+    {
+        var name = face == TileFace.PositiveX ? "+X" : face == TileFace.NegativeX ? "-X"
+            : face == TileFace.PositiveY ? "+Y" : face == TileFace.NegativeY ? "-Y"
+            : face == TileFace.PositiveZ ? "+Z" : "-Z";
+        return name + "\n" + (isOpen ? "OPEN" : "closed");
+    }
+
+    private static void ApplyOpenFaces(BuildingTileDefinition definition, TileFace openFaces)
+    {
+        definition.Configure(
+            definition.Layer, openFaces, definition.CanonicalSealCorners,
+            definition.Weight, definition.RootIdentityOpenFacesOverride, definition.AllowQuarterTurns);
+        EditorUtility.SetDirty(definition);
+        SceneView.RepaintAll();
+    }
+
+    private static void AutoDetectOpenFaces(BuildingTileDefinition definition)
+    {
+        var result = BuildingTileV2FaceDetector.Detect(definition.gameObject);
+        Undo.RecordObject(definition, "Auto-detect open faces");
+        ApplyOpenFaces(definition, result.OpenFaces);
+        var coverage = new List<string>(6);
+        foreach (var pair in result.Coverage) coverage.Add(pair.Key + ":" + pair.Value.ToString("F2"));
+        Debug.Log(definition.name + " auto-detected open faces: " + result.OpenFaces +
+                  " (" + string.Join(", ", coverage) + ")", definition);
     }
 
     private static void InitializeFromMeshBounds(BuildingTileDefinition definition)

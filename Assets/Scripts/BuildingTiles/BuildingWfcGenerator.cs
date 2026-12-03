@@ -32,6 +32,16 @@ namespace PillarsAbove.BuildingTiles
             TileFace.NegativeY, TileFace.PositiveZ, TileFace.NegativeZ
         };
 
+        /// <summary>Runtime configuration so a bootstrap can drive this generator without inspector setup.</summary>
+        public void Configure(BuildingTileCatalog catalogAsset, Vector3Int grid, float size, int seedValue, bool openBoundary)
+        {
+            catalog = catalogAsset;
+            gridSize = grid;
+            cellSize = size;
+            seed = seedValue;
+            allowOpenBoundary = openBoundary;
+        }
+
         private void Start()
         {
             if (generateOnStart) Generate();
@@ -41,6 +51,11 @@ namespace PillarsAbove.BuildingTiles
         public void Generate()
         {
             ClearGenerated();
+            if (catalog == null)
+            {
+                catalog = Resources.Load<BuildingTileCatalog>("BuildingTileCatalogV3")
+                    ?? Resources.Load<BuildingTileCatalog>("BuildingTileCatalogV2");
+            }
             if (catalog == null)
             {
                 Debug.LogError("BuildingWfcGenerator needs a BuildingTileCatalog.", this);

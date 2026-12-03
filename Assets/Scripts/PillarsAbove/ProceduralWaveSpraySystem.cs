@@ -153,7 +153,7 @@ namespace PillarsAbove
             var bestPoint = Vector3.zero;
             var bestNormal = Vector3.up;
             var checkedCount = 0;
-            var start = Mathf.Abs(other.GetInstanceID()) % vertexStride;
+            var start = (other.GetEntityId().GetHashCode() & int.MaxValue) % vertexStride;
             var sampleStep = Mathf.Max(vertexStride, sourceVertices.Length / Mathf.Max(1, maxVerticesCheckedPerCollider));
             var time = Time.time;
             var bounds = other.bounds;
