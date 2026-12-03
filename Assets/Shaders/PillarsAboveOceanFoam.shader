@@ -419,45 +419,57 @@ Shader "PillarsAbove/OceanFoam"
                         - _Time.y * _WaveSpeed * 1.3 + foamNoise * 3.4) * 0.5 + 0.5);
                 float crestFoam = crestMask * lerp(0.28, 1.0, brokenPattern) * lerp(0.62, 1.0, crestRibbons) * _CrestFoamStrength;
 
-                float shoreDistance;
-                float roundedShoreDistance;
-                float alongShoreNoise;
-                SampleShore(i.worldPosition.xz, shoreDistance, roundedShoreDistance, alongShoreNoise);
-                float lineToRoundBlend = smoothstep(1.4, max(1.5, _ShoreRingDistance * 0.92), shoreDistance);
-                float shoreMetric = lerp(shoreDistance, roundedShoreDistance, lineToRoundBlend);
-                float shoreProximity = 1.0 - smoothstep(0.05, _ShoreFoamDistance, shoreMetric);
-                float shoreRingRange = max(_ShoreRingDistance, 0.001);
-                float shoreDistance01 = saturate(shoreMetric / shoreRingRange);
-                float shoreVariation = sin(dot(i.worldPosition.xz, normalize(float2(0.83, -0.56))) * 1.7
-                    + _Time.y * 0.34 + foamDetail * 5.2) * 0.5 + 0.5;
-                float shoreBreakup = smoothstep(0.42, 0.68,
-                    foamNoise * 0.58 + foamDetail * 0.36 + shoreVariation * 0.18);
-                float shoreTime = _Time.y * lerp(0.34, 0.74, saturate(_WaveSpeed));
-                float driftingNoise = Fbm(i.worldPosition.xz * 0.35 + float2(shoreTime * 0.42, -shoreTime * 0.27));
-                float shoreJitter = (foamNoise - 0.5) * 0.85 + (foamDetail - 0.5) * 0.42
-                    + (alongShoreNoise - 0.5) * 0.95 + (driftingNoise - 0.5) * 0.72;
-                float movingDistance = shoreMetric - shoreTime;
-                float bandAOffset = fmod(movingDistance + 8.0 + alongShoreNoise * 1.7, 4.3 + foamNoise * 0.9);
-                float bandBOffset = fmod(movingDistance + 6.1 + alongShoreNoise * 2.4, 6.4 + foamDetail * 1.1);
-                float bandCOffset = fmod(movingDistance + 3.7 + foamNoise * 2.1, 8.9 + driftingNoise * 1.6);
-                float bandA = 1.0 - smoothstep(0.18, 0.88, abs(bandAOffset - (0.82 + shoreJitter * 0.42)));
-                float bandB = 1.0 - smoothstep(0.36, 1.32, abs(bandBOffset - (2.65 + shoreJitter * 0.92)));
-                float bandC = 1.0 - smoothstep(0.62, 2.05, abs(bandCOffset - (5.20 + shoreJitter * 1.45)));
-                float shoreRingMask = saturate(bandA * 0.58 + bandB * 0.44 + bandC * 0.24);
-                float shoreRingFade = smoothstep(0.01, 0.10, shoreDistance01) * (1.0 - smoothstep(0.86, 1.0, shoreDistance01));
-                float irregularShoreBreak = smoothstep(0.24, 0.72,
-                    Fbm(i.worldPosition.xz * 0.42 + alongShoreNoise * 4.0 + shoreTime * 0.18)
-                    + Fbm(i.worldPosition.xz * 1.05 - shoreTime * 0.22) * 0.36);
-                float shoreBloomRings = shoreRingMask * shoreRingFade
-                    * lerp(0.18, 1.0, shoreBreakup * irregularShoreBreak)
-                    * _ShoreRingStrength;
-                float shoreFoam = shoreProximity
-                    * smoothstep(0.30, 0.72, shoreBreakup + crestMask * 0.24)
-                    * _ShoreFoamStrength;
+                float shoreFoam = 0.0;
+                float shoreBloomRings = 0.0;
+                float shoreRipple = 0.0;
+                float2 fromShoreCenter = i.worldPosition.xz - _ShoreCenterRadius.xy;
+                // Both the polyline and noisy ring are inside this bound. Beyond the
+                // foam range, either distance produces zero shoreline contribution.
+                float outerShoreRadius = max(_ShoreCenterRadius.w, _ShoreCenterRadius.z + 1.66);
+                float shoreEffectRadius = outerShoreRadius + max(_ShoreFoamDistance, _ShoreRingDistance);
+                UNITY_BRANCH
+                if (dot(fromShoreCenter, fromShoreCenter) < shoreEffectRadius * shoreEffectRadius)
+                {
+                    float shoreDistance;
+                    float roundedShoreDistance;
+                    float alongShoreNoise;
+                    SampleShore(i.worldPosition.xz, shoreDistance, roundedShoreDistance, alongShoreNoise);
+                    float lineToRoundBlend = smoothstep(1.4, max(1.5, _ShoreRingDistance * 0.92), shoreDistance);
+                    float shoreMetric = lerp(shoreDistance, roundedShoreDistance, lineToRoundBlend);
+                    float shoreProximity = 1.0 - smoothstep(0.05, _ShoreFoamDistance, shoreMetric);
+                    float shoreRingRange = max(_ShoreRingDistance, 0.001);
+                    float shoreDistance01 = saturate(shoreMetric / shoreRingRange);
+                    float shoreVariation = sin(dot(i.worldPosition.xz, normalize(float2(0.83, -0.56))) * 1.7
+                        + _Time.y * 0.34 + foamDetail * 5.2) * 0.5 + 0.5;
+                    float shoreBreakup = smoothstep(0.42, 0.68,
+                        foamNoise * 0.58 + foamDetail * 0.36 + shoreVariation * 0.18);
+                    float shoreTime = _Time.y * lerp(0.34, 0.74, saturate(_WaveSpeed));
+                    float driftingNoise = Fbm(i.worldPosition.xz * 0.35 + float2(shoreTime * 0.42, -shoreTime * 0.27));
+                    float shoreJitter = (foamNoise - 0.5) * 0.85 + (foamDetail - 0.5) * 0.42
+                        + (alongShoreNoise - 0.5) * 0.95 + (driftingNoise - 0.5) * 0.72;
+                    float movingDistance = shoreMetric - shoreTime;
+                    float bandAOffset = fmod(movingDistance + 8.0 + alongShoreNoise * 1.7, 4.3 + foamNoise * 0.9);
+                    float bandBOffset = fmod(movingDistance + 6.1 + alongShoreNoise * 2.4, 6.4 + foamDetail * 1.1);
+                    float bandCOffset = fmod(movingDistance + 3.7 + foamNoise * 2.1, 8.9 + driftingNoise * 1.6);
+                    float bandA = 1.0 - smoothstep(0.18, 0.88, abs(bandAOffset - (0.82 + shoreJitter * 0.42)));
+                    float bandB = 1.0 - smoothstep(0.36, 1.32, abs(bandBOffset - (2.65 + shoreJitter * 0.92)));
+                    float bandC = 1.0 - smoothstep(0.62, 2.05, abs(bandCOffset - (5.20 + shoreJitter * 1.45)));
+                    float shoreRingMask = saturate(bandA * 0.58 + bandB * 0.44 + bandC * 0.24);
+                    float shoreRingFade = smoothstep(0.01, 0.10, shoreDistance01) * (1.0 - smoothstep(0.86, 1.0, shoreDistance01));
+                    float irregularShoreBreak = smoothstep(0.24, 0.72,
+                        Fbm(i.worldPosition.xz * 0.42 + alongShoreNoise * 4.0 + shoreTime * 0.18)
+                        + Fbm(i.worldPosition.xz * 1.05 - shoreTime * 0.22) * 0.36);
+                    shoreBloomRings = shoreRingMask * shoreRingFade
+                        * lerp(0.18, 1.0, shoreBreakup * irregularShoreBreak)
+                        * _ShoreRingStrength;
+                    shoreFoam = shoreProximity
+                        * smoothstep(0.30, 0.72, shoreBreakup + crestMask * 0.24)
+                        * _ShoreFoamStrength;
+                    shoreRipple = shoreProximity * (0.18 + shoreBreakup * 0.42) + shoreBloomRings * 0.46;
+                }
 
                 float foam = saturate(max(max(crestFoam, shoreFoam), shoreBloomRings));
                 foam *= lerp(0.18, 1.0, smoothstep(0.18, 0.52, foamNoise + foamDetail * 0.28));
-                float shoreRipple = shoreProximity * (0.18 + shoreBreakup * 0.42) + shoreBloomRings * 0.46;
                 waterColor = lerp(waterColor, _ShoreRippleColor.rgb, shoreRipple * 0.32);
                 waterColor = lerp(waterColor, _FoamColor.rgb, foam * 0.36 + shoreBloomRings * 0.18);
 

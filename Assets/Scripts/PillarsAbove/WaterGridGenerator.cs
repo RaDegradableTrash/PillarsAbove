@@ -45,6 +45,7 @@ namespace PillarsAbove
         private int cachedShoreSegmentCount;
         private Vector2 cachedShoreCenter;
         private float cachedShoreRadius = 1f;
+        private float cachedShoreOuterRadius;
         private Vector4 cachedWaterUvMin;
         private Vector4 cachedWaterUvSize = new Vector4(1f, 1f, 0f, 0f);
         private bool materialBindingsDirty = true;
@@ -399,7 +400,7 @@ namespace PillarsAbove
             }
 
             material.SetFloat("_ShoreSegmentCount", cachedShoreSegmentCount);
-            material.SetVector("_ShoreCenterRadius", new Vector4(cachedShoreCenter.x, cachedShoreCenter.y, cachedShoreRadius, 0f));
+            material.SetVector("_ShoreCenterRadius", new Vector4(cachedShoreCenter.x, cachedShoreCenter.y, cachedShoreRadius, cachedShoreOuterRadius));
             if (cachedShoreSegmentCount > 0)
             {
                 material.SetVectorArray("_ShoreSegments", shoreSegments);
@@ -494,6 +495,16 @@ namespace PillarsAbove
             cachedShoreSegmentCount = pillarGrid != null
                 ? pillarGrid.FillWaterShoreSegments(shoreSegments, out cachedShoreCenter, out cachedShoreRadius)
                 : 0;
+
+            var maxDistanceSquared = 0f;
+            for (var index = 0; index < cachedShoreSegmentCount; index++)
+            {
+                var segment = shoreSegments[index];
+                var a = new Vector2(segment.x, segment.y) - cachedShoreCenter;
+                var b = new Vector2(segment.z, segment.w) - cachedShoreCenter;
+                maxDistanceSquared = Mathf.Max(maxDistanceSquared, Mathf.Max(a.sqrMagnitude, b.sqrMagnitude));
+            }
+            cachedShoreOuterRadius = Mathf.Sqrt(maxDistanceSquared);
         }
 
         private void RefreshSimulationTextureBindings(bool force = false)

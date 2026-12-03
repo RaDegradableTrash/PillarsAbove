@@ -68,6 +68,68 @@ public sealed class BuildingTileMeshSeamEditor : Editor
         {
             AutoDetectOpenFaces(definition);
         }
+
+        var surfaceFaces = (TileFace)EditorGUILayout.EnumFlagsField("Placement Surface Faces", definition.PlacementSurfaceFaces);
+        if (surfaceFaces != definition.PlacementSurfaceFaces)
+        {
+            ApplyPlacementSurfaceFaces(definition, surfaceFaces);
+        }
+        EditorGUILayout.HelpBox("Select the exterior faces this tile renders during placement. None uses the mesh normals.", MessageType.Info);
+        var insideCorner = EditorGUILayout.Toggle("Placement Inside Corner Cap", definition.PlacementInsideCornerCap);
+        if (insideCorner != definition.PlacementInsideCornerCap)
+        {
+            ApplyPlacementInsideCornerCap(definition, insideCorner);
+        }
+        var vertexMask = EditorGUILayout.IntSlider("Placement Vertex Mask", definition.PlacementVertexMask, 0, 255);
+        if (vertexMask != definition.PlacementVertexMask)
+        {
+            ApplyPlacementVertexMask(definition, vertexMask);
+        }
+        if (vertexMask != 0)
+        {
+            EditorGUILayout.HelpBox("Occupied octants use bit index x + 2y + 4z, with positive root-space axes counted as 1. The model pivots at the shared vertex.", MessageType.Info);
+        }
+        var valence = EditorGUILayout.IntField("Radial Cap Sectors", definition.PlacementRadialCapValence);
+        var radialMask = definition.PlacementRadialVertexMask;
+        if (valence != 0)
+        {
+            radialMask = EditorGUILayout.IntField(
+                new GUIContent("Radial Occupancy Mask", "Lower sectors occupy the first bits, followed by the upper sectors. Zero selects the single-recess cap."), radialMask);
+        }
+        if (valence != definition.PlacementRadialCapValence || radialMask != definition.PlacementRadialVertexMask)
+        {
+            ApplyPlacementRadialCapValence(definition, valence, radialMask);
+        }
+    }
+
+    public static void ApplyPlacementRadialCapValence(BuildingTileDefinition definition, int valence, int mask = 0)
+    {
+        Undo.RecordObject(definition, "Set radial cap sectors");
+        definition.SetPlacementRadialCap(valence is >= 3 and <= 6 ? valence : 0, mask);
+        EditorUtility.SetDirty(definition);
+    }
+
+    public static void ApplyPlacementVertexMask(BuildingTileDefinition definition, int mask)
+    {
+        Undo.RecordObject(definition, "Set placement vertex mask");
+        definition.SetPlacementVertexMask(mask);
+        EditorUtility.SetDirty(definition);
+    }
+
+    public static void ApplyPlacementInsideCornerCap(BuildingTileDefinition definition, bool enabled)
+    {
+        Undo.RecordObject(definition, "Set placement inside corner cap");
+        definition.SetPlacementInsideCornerCap(enabled);
+        EditorUtility.SetDirty(definition);
+    }
+
+    public static void ApplyPlacementSurfaceFaces(BuildingTileDefinition definition, TileFace faces)
+    {
+        var directions = TileFace.PositiveX | TileFace.NegativeX | TileFace.PositiveY |
+            TileFace.NegativeY | TileFace.PositiveZ | TileFace.NegativeZ;
+        Undo.RecordObject(definition, "Set placement surface faces");
+        definition.SetPlacementSurfaceFaces(faces & directions);
+        EditorUtility.SetDirty(definition);
     }
 
     private void OnSceneGUI()

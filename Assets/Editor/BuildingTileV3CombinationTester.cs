@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using PillarsAbove;
 using PillarsAbove.BuildingTiles;
 using UnityEditor;
@@ -88,6 +89,568 @@ public static class BuildingTileV3CombinationTester
         ValidateCatalogSelectionReachability(catalog);
 
         Debug.Log("V3 combination tests passed.");
+    }
+
+    [MenuItem("Tools/Pillars Above/Test V3 Placement Surface Rules")]
+    public static void RunPlacementSurfaceRules()
+    {
+        ValidateRuntimeMeshReadability();
+        ValidatePlacementSurfaceArrangement("single", new[] { Vector3Int.zero });
+        foreach (var direction in FaceOffsets)
+        {
+            ValidatePlacementSurfaceArrangement("pair " + direction, new[] { Vector3Int.zero, direction });
+        }
+        var corner = new[] { Vector3Int.zero, Vector3Int.right, Vector3Int.forward };
+        ValidatePlacementSurfaceArrangement("L corner", corner);
+        ValidatePlacementSurfaceArrangement("T junction", new[]
+        {
+            Vector3Int.zero, Vector3Int.right, Vector3Int.left, Vector3Int.up
+        });
+        var stair = new[]
+        {
+            Vector3Int.zero, Vector3Int.right, Vector3Int.right + Vector3Int.up
+        };
+        ValidatePlacementSurfaceArrangement("stair", stair);
+        ValidateSkewedInsideCorner("skewed L corner", corner);
+        ValidateSkewedInsideCorner("skewed stair", stair);
+        ValidatePlacementSurfaceArrangement("sheet", BuildPlane3x3());
+        ValidatePlacementSurfaceArrangement("covered center", BuildFaceNeighborCavity());
+        ValidatePlacementSurfaceArrangement("solid", BuildSolid3x3x3());
+        ValidateSkewedPlacementSurfaceRoles();
+        ValidateStoneBuildingContact();
+        ValidateVertexJointShells();
+        ValidateSplitRadialJointShell();
+        Debug.Log("V3 placement surface rules passed, including skewed multi-cell joints, removal, refill, and stone contacts.");
+    }
+
+    private static void ValidateRuntimeMeshReadability()
+    {
+        var catalog = Resources.Load<BuildingTileCatalog>("BuildingTileCatalogV3");
+        foreach (var prefab in catalog.Prefabs)
+        {
+            if (prefab == null) continue;
+            foreach (var filter in prefab.GetComponentsInChildren<MeshFilter>(true))
+            {
+                var mesh = filter.sharedMesh;
+                if (mesh != null && !mesh.isReadable)
+                {
+                    var path = AssetDatabase.GetAssetPath(mesh);
+                    throw new InvalidOperationException($"{prefab.name} needs a readable mesh for runtime deformation: {path}.");
+                }
+            }
+        }
+    }
+
+    private static void ValidateVertexJointShells()
+    {
+        foreach (var mask in new[] { 0x17, 0x1B, 0x1D, 0x1F, 0x3D, 0x3F, 0x6F, 0x7E, 0x7F })
+        {
+            BuildingTileV2Placement.ClearPlacementState();
+            var root = new GameObject("Skewed multi-cell joint " + mask);
+            var occupants = new Dictionary<int, Transform>();
+            var context = new BuildingTileV2Placement.TileCellContext();
+            try
+            {
+                for (var bit = 0; bit < 8; bit++)
+                {
+                    if ((mask & (1 << bit)) != 0) Place(bit);
+                }
+                Verify(mask);
+                if (mask == 0x7F)
+                {
+                    BuildingTileV2Placement.RemoveCell("6");
+                    occupants.Remove(6);
+                    Verify(0x3F);
+                    Place(6);
+                    Verify(0x7F);
+                }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+                BuildingTileV2Placement.ClearPlacementState();
+            }
+
+            void Place(int bit)
+            {
+                var cell = new Vector3Int(bit & 1, (bit >> 1) & 1, (bit >> 2) & 1);
+                var corners = Array.ConvertAll(CellCorners(cell), point => point + new Vector3(
+                    0.08f * point.x * point.z + 0.1f * point.y, 0f, 0.09f * point.x + 0.035f * point.x * point.y));
+                occupants.Add(bit, BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, corners, null, "Cell " + bit, bit.ToString(), solidContext: context).transform);
+            }
+
+            void Verify(int expected)
+            {
+                var edges = new Dictionary<(Vector3Int, Vector3Int), int>();
+                var vertices = new List<Vector3>();
+                var modeledJoint = false;
+                foreach (var cell in occupants.Values)
+                {
+                    modeledJoint |= cell.Cast<Transform>().Any(child =>
+                        child.GetComponent<BuildingTileDefinition>()?.PlacementVertexMask > 0);
+                    AccumulateSurfaceEdges(cell, edges, vertices);
+                }
+                if (!modeledJoint || CountOpenVertexJointEdges(edges) != 0)
+                {
+                    throw new InvalidOperationException("Skewed vertex joint " + expected.ToString("X2") + " has an open or missing surface.");
+                }
+            }
+        }
+    }
+
+    private static void ValidateSplitRadialJointShell()
+    {
+        var spokes = new[]
+        {
+            new Vector3(-0.55f, 0f, 0f), new Vector3(-0.35f, 0f, -0.64f),
+            new Vector3(0.31f, 0f, -0.52f), new Vector3(0.58f, 0f, 0f),
+            new Vector3(0.04f, 0f, 0.29f)
+        };
+        var sectors = new BuildingTileV2Placement.FootprintSector[spokes.Length];
+        for (var index = 0; index < spokes.Length; index++)
+        {
+            var a = spokes[index];
+            var b = spokes[(index + 1) % spokes.Length];
+            var center = (a + b) * 0.87f;
+            sectors[index] = new BuildingTileV2Placement.FootprintSector(a, b, center);
+        }
+
+        var root = new GameObject("Split five-sector joint test");
+        BuildingTileV2Placement.ClearPlacementState();
+        try
+        {
+            var solid = new BuildingTileV2Placement.TileCellContext();
+            Place(0, -1);
+            Place(1, -1);
+            Place(0, 0);
+            Place(2, 0);
+            var edges = new Dictionary<(Vector3Int, Vector3Int), int>();
+            AccumulateSurfaceEdges(root.transform, edges, new List<Vector3>());
+            var modeledJoint = root.GetComponentsInChildren<BuildingTileDefinition>().Any(
+                definition => definition.PlacementRadialCapValence == 5 && definition.PlacementRadialVertexMask == 0xA3);
+            var openEdges = CountOpenVertexJointEdges(edges);
+            if (!modeledJoint || openEdges != 0)
+                throw new InvalidOperationException($"Split five-sector step has {openEdges} open edges, prefab present {modeledJoint}.");
+
+            void Place(int index, int layer)
+            {
+                var sector = sectors[index];
+                var a = 2f * sector.EdgeA;
+                var b = 2f * sector.EdgeB;
+                var opposite = 4f * sector.Center - a - b;
+                var bottom = layer * Vector3.up;
+                var top = (layer + 1) * Vector3.up;
+                var corners = new[] { bottom, a + bottom, opposite + bottom, b + bottom, top, a + top, opposite + top, b + top };
+                var key = $"Sector {index}, layer {layer}";
+                var footprint = new BuildingTileV2Placement.FootprintSector[][] { sectors, null, null, null };
+                BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, corners, null, key, key, solidContext: solid, footprint: footprint);
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+            BuildingTileV2Placement.ClearPlacementState();
+        }
+    }
+
+    private static int CountOpenVertexJointEdges(Dictionary<(Vector3Int, Vector3Int), int> edges)
+    {
+        var boundary = edges.Where(edge => edge.Value == 1).Select(edge => edge.Key).ToArray();
+        var vertices = boundary.SelectMany(edge => new[] { edge.Item1, edge.Item2 }).Distinct().ToArray();
+        var segments = new Dictionary<(Vector3Int, Vector3Int), int>();
+        foreach (var (a, b) in boundary)
+        {
+            var direction = (Vector3)(b - a);
+            var points = vertices.Where(point =>
+            {
+                var delta = (Vector3)(point - a);
+                var fraction = Vector3.Dot(direction, delta) / direction.sqrMagnitude;
+                return fraction >= 0f && fraction <= 1f &&
+                    Vector3.Cross(direction.normalized, delta).sqrMagnitude < 2f;
+            }).OrderBy(point => Vector3.Dot(point - a, direction)).ToArray();
+            for (var index = 1; index < points.Length; index++)
+            {
+                var pair = (points[index - 1], points[index]);
+                segments.TryGetValue(pair, out var count);
+                segments[pair] = count + 1;
+            }
+        }
+        return edges.Count(edge => edge.Value > 2) + segments.Count(edge => edge.Value != 2);
+    }
+
+    private static void ValidatePlacementSurfaceArrangement(string label, Vector3Int[] positions)
+    {
+        BuildingTileV2Placement.ClearPlacementState();
+        var root = new GameObject("V3 Placement Surface Test");
+        try
+        {
+            var occupied = new HashSet<Vector3Int>(positions);
+            var containers = new Dictionary<Vector3Int, Transform>();
+            foreach (var position in positions)
+            {
+                containers.Add(position, BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, CellCorners(position), null, "Cell " + Key(position), Key(position)).transform);
+            }
+            foreach (var position in positions)
+            {
+                var container = containers[position];
+                ValidatePlacementSurfaceRoles(label, position, container, ExposedFaces(position, occupied), occupied);
+                if (positions.Length == 1)
+                {
+                    ValidateRoundedShell(container, position, TileFace.None);
+                }
+            }
+            if (label == "L corner" || label == "stair")
+            {
+                ValidateInsideCornerShell(label, occupied, containers);
+            }
+
+            if (positions.Length > 1)
+            {
+                var removed = positions[1];
+                BuildingTileV2Placement.RemoveCell(Key(removed));
+                occupied.Remove(removed);
+                foreach (var position in occupied)
+                {
+                    ValidatePlacementSurfaceRoles(label + " after removal", position, containers[position],
+                        ExposedFaces(position, occupied), occupied);
+                }
+                containers[removed] = BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, CellCorners(removed), null, "Restored cell", Key(removed)).transform;
+                occupied.Add(removed);
+                foreach (var position in occupied)
+                {
+                    ValidatePlacementSurfaceRoles(label + " after refill", position, containers[position],
+                        ExposedFaces(position, occupied), occupied);
+                }
+                if (label == "L corner" || label == "stair")
+                {
+                    ValidateInsideCornerShell(label + " after refill", occupied, containers);
+                }
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+            BuildingTileV2Placement.ClearPlacementState();
+        }
+    }
+
+    private static void ValidatePlacementSurfaceRoles(
+        string label, Vector3Int position, Transform container, TileFace exposed, HashSet<Vector3Int> occupied = null)
+    {
+        container.localScale = Vector3.one;
+        for (var octant = 0; octant < OctantUVW.Length; octant++)
+        {
+            var expected = SingleCellOctantMask(octant) & exposed;
+            var tile = FindOctantChild(container, octant);
+            if (occupied != null && HasModeledJointAtOctant(position, octant, occupied))
+            {
+                if (tile != null)
+                {
+                    throw new InvalidOperationException(label + " retained a single-octant tile inside a modeled vertex joint.");
+                }
+                continue;
+            }
+            if (occupied != null && HasInsideCornerAtOctant(position, octant, occupied))
+            {
+                var cap = container.Cast<Transform>().FirstOrDefault(child =>
+                    child.name.StartsWith("Inside Corner " + octant + " ", StringComparison.Ordinal));
+                if (tile != null || ((cap != null) != (CountOpenFaces(expected) == 1)) ||
+                    (cap != null && !cap.GetComponent<BuildingTileDefinition>().PlacementInsideCornerCap))
+                {
+                    throw new InvalidOperationException(label + " has an incorrect inside-corner rule at " + position + " octant " + octant);
+                }
+                continue;
+            }
+            if (expected == TileFace.None && tile == null)
+            {
+                continue;
+            }
+
+            var definition = tile != null ? tile.GetComponent<BuildingTileDefinition>() : null;
+            if (expected == TileFace.None || definition == null || definition.PlacementSurfaceFaces != expected)
+            {
+                throw new InvalidOperationException(label + " " + position + " octant " + octant +
+                    " expected " + expected + ", got " + (tile != null ? tile.name : "no tile") + ".");
+            }
+
+            var mesh = tile.GetComponentInChildren<MeshFilter>();
+            if (mesh == null || mesh.sharedMesh == null || mesh.sharedMesh.vertexCount == 0)
+            {
+                throw new InvalidOperationException(label + " " + tile.name + " lost its modeled mesh.");
+            }
+
+            foreach (var face in Faces6)
+            {
+                var area = RuntimeSignedFaceArea(tile, face);
+                if (((expected & face) != 0) != (area >= 0.1f))
+                {
+                    throw new InvalidOperationException(label + " " + tile.name + " has unexpected geometry for " + face + ".");
+                }
+            }
+        }
+    }
+
+    private static bool HasModeledJointAtOctant(Vector3Int position, int octant, HashSet<Vector3Int> occupied)
+    {
+        var vertex = position + Vector3Int.RoundToInt(OctantUVW[octant]);
+        var neighboring = occupied.Where(cell =>
+            cell.x <= vertex.x && cell.x >= vertex.x - 1 &&
+            cell.y <= vertex.y && cell.y >= vertex.y - 1 &&
+            cell.z <= vertex.z && cell.z >= vertex.z - 1).ToArray();
+        if (neighboring.Length < 4 || neighboring.Length == 8) return false;
+        if (neighboring.Length == 4 && Enumerable.Range(0, 3).Any(axis =>
+            neighboring.All(cell => cell[axis] == neighboring[0][axis])))
+        {
+            return false;
+        }
+        var reached = new HashSet<Vector3Int> { neighboring[0] };
+        for (var pass = 0; pass < neighboring.Length; pass++)
+        {
+            foreach (var cell in neighboring)
+            {
+                if (FaceOffsets.Any(offset => reached.Contains(cell + offset))) reached.Add(cell);
+            }
+        }
+        return reached.Count == neighboring.Length;
+    }
+
+    private static bool HasInsideCornerAtOctant(Vector3Int position, int octant, HashSet<Vector3Int> occupied)
+    {
+        var vertex = position + Vector3Int.RoundToInt(OctantUVW[octant]);
+        var neighbors = occupied.Where(cell =>
+            cell.x <= vertex.x && cell.x >= vertex.x - 1 &&
+            cell.y <= vertex.y && cell.y >= vertex.y - 1 &&
+            cell.z <= vertex.z && cell.z >= vertex.z - 1).ToArray();
+        return neighbors.Length == 3 && neighbors.Any(cell =>
+            neighbors.Count(other => (other - cell).sqrMagnitude == 1) == 2);
+    }
+
+    private static void ValidateInsideCornerShell(
+        string label, HashSet<Vector3Int> occupied, Dictionary<Vector3Int, Transform> containers)
+    {
+        var edges = new Dictionary<(Vector3Int, Vector3Int), int>();
+        var vertices = new List<Vector3>();
+        var capCount = 0;
+        foreach (var cell in occupied)
+        {
+            var container = containers[cell];
+            capCount += container.Cast<Transform>().Count(child =>
+                child.GetComponent<BuildingTileDefinition>()?.PlacementInsideCornerCap == true);
+            AccumulateSurfaceEdges(container, edges, vertices);
+        }
+
+        if (capCount != 2 || edges.Count == 0 || edges.Any(edge => edge.Value != 2))
+        {
+            throw new InvalidOperationException(label + " is open after assigning " + capCount + " authored inside corner caps.");
+        }
+    }
+
+    private static void ValidateSkewedInsideCorner(string label, Vector3Int[] positions)
+    {
+        BuildingTileV2Placement.ClearPlacementState();
+        var root = new GameObject(label);
+        try
+        {
+            var containers = new Dictionary<Vector3Int, Transform>();
+            foreach (var position in positions)
+            {
+                var corners = Array.ConvertAll(CellCorners(position), point => point + new Vector3(
+                    0.08f * point.x * point.z + 0.1f * point.y, 0f, 0.09f * point.x + 0.035f * point.x * point.y));
+                containers.Add(position, BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, corners, null, "Cell " + Key(position), Key(position)).transform);
+            }
+            foreach (var container in containers.Values) container.localScale = Vector3.one;
+            ValidateInsideCornerShell(label, new HashSet<Vector3Int>(positions), containers);
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+            BuildingTileV2Placement.ClearPlacementState();
+        }
+    }
+
+    private static void ValidateRoundedShell(Transform container, Vector3Int cell, TileFace contact)
+    {
+        var edgeCounts = new Dictionary<(Vector3Int, Vector3Int), int>();
+        AccumulateSurfaceEdges(container, edgeCounts, new List<Vector3>());
+
+        var normal = FaceNormal(contact);
+        var center = (CellMin(cell) + CellMax(cell)) * 0.5f;
+        var contactPlane = Vector3.Dot(center + normal * CellSize * 0.5f, normal) * 10000f;
+        foreach (var pair in edgeCounts)
+        {
+            if (pair.Value == 2) continue;
+            var (a, b) = pair.Key;
+            var onContact = contact != TileFace.None && pair.Value == 1 &&
+                Mathf.Abs(Vector3.Dot(a, normal) - contactPlane) <= 1f &&
+                Mathf.Abs(Vector3.Dot(b, normal) - contactPlane) <= 1f;
+            if (!onContact)
+            {
+                throw new InvalidOperationException("The modeled rounded block has an open edge away from its contact face.");
+            }
+        }
+
+        if (edgeCounts.Count == 0 || RuntimeSignedFaceArea(container, TileFace.PositiveY) >= CellSize * CellSize - 0.01f)
+        {
+            throw new InvalidOperationException("Expected a modeled rounded silhouette.");
+        }
+    }
+
+    private static void AccumulateSurfaceEdges(
+        Transform container, Dictionary<(Vector3Int, Vector3Int), int> edgeCounts, List<Vector3> weldedPositions)
+    {
+        foreach (var filter in container.GetComponentsInChildren<MeshFilter>())
+        {
+            var mesh = filter.sharedMesh;
+            var vertices = Array.ConvertAll(mesh.vertices, point => Weld(filter.transform.TransformPoint(point)));
+            var triangles = mesh.triangles;
+            for (var index = 0; index < triangles.Length; index += 3)
+            {
+                AddEdge(vertices[triangles[index]], vertices[triangles[index + 1]]);
+                AddEdge(vertices[triangles[index + 1]], vertices[triangles[index + 2]]);
+                AddEdge(vertices[triangles[index + 2]], vertices[triangles[index]]);
+            }
+        }
+
+        Vector3Int Weld(Vector3 point)
+        {
+            const float toleranceSquared = 1e-8f;
+            foreach (var existing in weldedPositions)
+            {
+                if ((existing - point).sqrMagnitude <= toleranceSquared)
+                {
+                    return Vector3Int.RoundToInt(existing * 10000f);
+                }
+            }
+            weldedPositions.Add(point);
+            return Vector3Int.RoundToInt(point * 10000f);
+        }
+
+        void AddEdge(Vector3Int a, Vector3Int b)
+        {
+            if (a == b) return;
+            if (a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z))))
+            {
+                (a, b) = (b, a);
+            }
+            var edge = (a, b);
+            edgeCounts.TryGetValue(edge, out var count);
+            edgeCounts[edge] = count + 1;
+        }
+    }
+
+    private static void ValidateStoneBuildingContact()
+    {
+        BuildingTileV2Placement.ClearPlacementState();
+        var root = new GameObject("V3 Stone Contact Test");
+        try
+        {
+            foreach (var direction in FaceOffsets)
+            {
+                var stone = CellCorners(Vector3Int.zero);
+                var context = new BuildingTileV2Placement.TileCellContext();
+                context.AddCell("stone", stone);
+                var original = BuildingTileV2Placement.BuildContextualCellSignature(stone, "stone", context);
+                var corners = CellCorners(direction);
+                var building = BuildingTileV2Placement.SpawnDeformedTile(
+                    root.transform, corners, null, "Building", "building", solidContext: context);
+                var expected = ExposedFaces(direction, new HashSet<Vector3Int> { Vector3Int.zero, direction });
+                ValidatePlacementSurfaceRoles("attached to stone", direction, building.transform, expected);
+                var front = Faces6[Array.IndexOf(FaceOffsets, direction)];
+                ValidateRoundedShell(building.transform, direction, OppositeFace(front));
+
+                if (original != BuildingTileV2Placement.BuildContextualCellSignature(stone, "stone", context))
+                {
+                    throw new InvalidOperationException("Attaching a building opened the stone face at " + direction + ".");
+                }
+
+                var opposite = Faces6[Array.IndexOf(FaceOffsets, direction)];
+                context.AddCarvedCell(corners);
+                var carved = BuildingTileV2Placement.SpawnContextualOctantCell(
+                    root.transform, stone, null, "Carved stone", "stone", context);
+                var facePlanes = 0;
+                foreach (Transform tile in carved.transform)
+                {
+                    var definition = tile.GetComponent<BuildingTileDefinition>();
+                    if (tile.name.StartsWith("Carved Octant ", StringComparison.Ordinal) &&
+                        definition != null && definition.PlacementSurfaceFaces == opposite)
+                    {
+                        facePlanes++;
+                    }
+                }
+                if (facePlanes != 4)
+                {
+                    throw new InvalidOperationException("Carved face " + opposite + " needs four flush rule tiles.");
+                }
+
+                context.Clear();
+                BuildingTileV2Placement.RefreshCellsTouching(stone);
+                ValidatePlacementSurfaceRoles("after stone removal", direction, building.transform,
+                    ExposedFaces(direction, new HashSet<Vector3Int> { direction }));
+                BuildingTileV2Placement.RemoveCell("building");
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+            BuildingTileV2Placement.ClearPlacementState();
+        }
+    }
+
+    private static void ValidateSkewedPlacementSurfaceRoles()
+    {
+        var root = new GameObject("Skewed V3 Placement Surface Test");
+        var context = new BuildingTileV2Placement.TileCellContext();
+        try
+        {
+            var center = CellCorners(Vector3Int.zero);
+            foreach (var offset in FaceOffsets)
+            {
+                if (offset == Vector3Int.up) continue;
+                var neighbor = CellCorners(offset);
+                Skew(neighbor);
+                context.AddCell(Key(offset), neighbor);
+            }
+            Skew(center);
+            context.AddCell(Key(Vector3Int.zero), center);
+            var cell = BuildingTileV2Placement.SpawnContextualOctantCell(
+                root.transform, center, null, "Skewed top", Key(Vector3Int.zero), context);
+            if (cell.transform.childCount != 4)
+            {
+                throw new InvalidOperationException("A covered skewed cell should have four top octants.");
+            }
+
+            var referenceCorners = new[] { center[2], center[3], center[6], center[7] };
+            foreach (var point in referenceCorners)
+            {
+                var found = false;
+                foreach (var filter in cell.GetComponentsInChildren<MeshFilter>())
+                {
+                    foreach (var vertex in filter.sharedMesh.vertices)
+                    {
+                        found |= (filter.transform.TransformPoint(vertex) - point).sqrMagnitude < 0.00001f;
+                    }
+                }
+                if (!found) throw new InvalidOperationException("Skewed surface mesh missed grid corner " + point + ".");
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+        }
+
+        static void Skew(Vector3[] corners)
+        {
+            for (var index = 0; index < corners.Length; index++)
+            {
+                var point = corners[index];
+                corners[index] = point + new Vector3(0.15f * point.z + 0.08f * point.x * point.z, 0f, 0f);
+            }
+        }
     }
 
     [MenuItem("Tools/Pillars Above/Test V3 Single Cell Uses 8 Corner Blocks")]
@@ -201,33 +764,23 @@ public static class BuildingTileV3CombinationTester
 
             var generator = host.AddComponent<PillarGridGenerator>();
             generator.Generate();
-            generator.EditorTestUpdateVisiblePillarCells();
-            if (generator.EditorTestPillarRenderVertexCount <= 0 ||
-                generator.EditorTestPillarColliderVertexCount <= 0 ||
-                generator.EditorTestPillarRenderVertexCount > generator.EditorTestPillarColliderVertexCount)
+            if (generator.EditorTestPillarRenderVertexCount <= 0 || generator.EditorTestPillarBuildingTileCellCount <= 0)
             {
-                throw new InvalidOperationException("PillarGridGenerator visible pillar cell mesh failed. renderVertices=" +
-                                                    generator.EditorTestPillarRenderVertexCount +
-                                                    " colliderVertices=" + generator.EditorTestPillarColliderVertexCount + ".");
+                throw new InvalidOperationException("The pillar has no authored surface meshes.");
             }
-            if (generator.EditorTestPillarBuildingTileCellCount <= 0)
+
+            var chunks = host.GetComponentsInChildren<MeshRenderer>().Where(renderer => renderer.name.StartsWith("Pillar Surface ", StringComparison.Ordinal)).ToArray();
+            if (chunks.Length == 0 || chunks.Any(renderer =>
+                renderer.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.On || !renderer.receiveShadows))
             {
-                throw new InvalidOperationException("PillarGridGenerator did not build pillar surface cells from BuildingTiles.");
-            }
-            var pillarPrefab = generator.EditorTestFirstPillarBuildingTilePrefabName;
-            var pillarChildCount = generator.EditorTestFirstPillarBuildingTileChildCount;
-            if (!IsPillarSurfacePlaneTile(pillarPrefab) || pillarChildCount != 1)
-            {
-                throw new InvalidOperationException("PillarGridGenerator did not build flat pillar surface cells from plane BuildingTiles. firstPrefab=" +
-                                                    (string.IsNullOrEmpty(pillarPrefab) ? "null" : pillarPrefab) +
-                                                    " childCount=" + pillarChildCount + ".");
+                throw new InvalidOperationException("Pillar surface chunks must cast and receive shadows.");
             }
 
             var pillarRay = new Ray(cameraObject.transform.position, cameraObject.transform.forward);
             var rayPlaced = generator.EditorTestPlaceFromWorldRay(pillarRay, out var rayPlacementKey, out var rayMeshQuadIndex);
             if (rayPlaced == null || string.IsNullOrEmpty(rayPlacementKey) || rayMeshQuadIndex < 0)
             {
-                throw new InvalidOperationException("PillarGridGenerator could not place from the visible-culled pillar collider ray. key=" +
+                throw new InvalidOperationException("PillarGridGenerator could not place from the pillar collider ray. key=" +
                                                     rayPlacementKey + " quad=" + rayMeshQuadIndex + ".");
             }
             generator.EditorTestRemoveCellByKey(rayPlacementKey);
@@ -308,10 +861,7 @@ public static class BuildingTileV3CombinationTester
                       " triangles=" + (mesh.triangles.Length / 3) +
                       " outlineVertices=" + generator.EditorTestActiveCellOutlineVertexCount +
                       " pillarRenderVertices=" + generator.EditorTestPillarRenderVertexCount +
-                      " pillarBuildingTileCells=" + generator.EditorTestPillarBuildingTileCellCount +
-                      " pillarPrefab=" + pillarPrefab +
-                      " pillarChildren=" + pillarChildCount +
-                      " pillarColliderVertices=" + generator.EditorTestPillarColliderVertexCount + ".");
+                      " pillarBuildingTileCells=" + generator.EditorTestPillarBuildingTileCellCount + ".");
         }
         finally
         {
@@ -3803,10 +4353,10 @@ public static class BuildingTileV3CombinationTester
 
     private static bool IsFullCornerBlock(string prefabName)
     {
-        return prefabName == "V31_Cube_036" || prefabName == "V31_Cube_038" ||
-               prefabName == "V31_Cube_042" || prefabName == "V31_Cube_044" ||
-               prefabName == "V31_Cube_054" || prefabName == "V31_Cube_056" ||
-               prefabName == "V31_Cube_060" || prefabName == "V31_Cube_062";
+        return prefabName == "V31_Cube_035" || prefabName == "V31_Cube_037" ||
+               prefabName == "V31_Cube_041" || prefabName == "V31_Cube_043" ||
+               prefabName == "V31_Cube_053" || prefabName == "V31_Cube_055" ||
+               prefabName == "V31_Cube_059" || prefabName == "V31_Cube_061";
     }
 
     private static void ValidateSmallCornerRuntimeBounds(string label, Transform child)
@@ -3823,11 +4373,6 @@ public static class BuildingTileV3CombinationTester
             throw new InvalidOperationException(label + " corner block should fit one octant, got bounds=" +
                                                 FormatBounds(bounds) + " child=" + child.name + ".");
         }
-    }
-
-    private static bool IsPillarSurfacePlaneTile(string prefabName)
-    {
-        return prefabName == "V31_Cube_047";
     }
 
     private static bool IsPillarForcedSolidVolumeTile(string prefabName)

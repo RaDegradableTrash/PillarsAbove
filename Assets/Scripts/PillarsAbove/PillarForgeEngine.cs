@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using PillarsAbove.BuildingTiles;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace PillarsAbove
 {
@@ -196,34 +195,6 @@ namespace PillarsAbove
         private int stoneCellCount;
         private bool initialized;
         private bool suppressTileInstantiation;
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-        private static void Bootstrap()
-        {
-            if (string.Equals(SceneManager.GetActiveScene().name, "V2", StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            foreach (var engine in FindObjectsOfType<PillarForgeEngine>())
-            {
-                if ((engine.gameObject.hideFlags & HideFlags.HideAndDontSave) == 0)
-                {
-                    return;
-                }
-            }
-
-            foreach (var leakedValidationEngine in FindObjectsOfType<PillarForgeEngine>())
-            {
-                if ((leakedValidationEngine.gameObject.hideFlags & HideFlags.HideAndDontSave) != 0)
-                {
-                    Destroy(leakedValidationEngine.gameObject);
-                }
-            }
-
-            var host = new GameObject("Pillars Above Engine");
-            host.AddComponent<PillarForgeEngine>();
-        }
 
         private void Awake()
         {

@@ -6,7 +6,7 @@ namespace PillarsAbove.BuildingTiles
 {
     /// <summary>
     /// Renders the BuildingTilesV2 prefab set in-game so the imported tiles are actually exercised at
-    /// runtime. In the V2 scene it spawns a BuildingWfcGenerator driven by the V2 catalog, solving a
+    /// runtime. In SampleScene it spawns a BuildingWfcGenerator driven by the V2 catalog, solving a
     /// small WFC grid of V2 tiles with seam stitching. This is a preview of the tile pipeline
     /// (deformed octants on the pillar/placed cells arrive in later phases). Delete this file to
     /// disable the preview.
@@ -28,7 +28,7 @@ namespace PillarsAbove.BuildingTiles
                 return;
             }
 
-            if (!string.Equals(SceneManager.GetActiveScene().name, "V2", System.StringComparison.Ordinal))
+            if (!string.Equals(SceneManager.GetActiveScene().name, "SampleScene", System.StringComparison.Ordinal))
             {
                 return;
             }

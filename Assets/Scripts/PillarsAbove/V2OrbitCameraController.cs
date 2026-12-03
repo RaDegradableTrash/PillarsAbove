@@ -28,7 +28,7 @@ namespace PillarsAbove
         private static extern int CGWarpMouseCursorPosition(CGPoint newCursorPosition);
 #endif
 
-        [Header("SampleScene orbit behavior")]
+        [Header("Orbit")]
         [SerializeField] private Vector2 targetHorizontal = Vector2.zero;
         [SerializeField] private float targetHeight;
         [SerializeField] private float orbitYaw = 42f;
@@ -41,19 +41,12 @@ namespace PillarsAbove
         [SerializeField, Min(0f)] private float panSpeed = 0.032f;
         [SerializeField, Min(0f)] private float keyboardVerticalSpeed = 8f;
         [SerializeField, Min(0f)] private float zoomSpeed = 1.5f;
-        [SerializeField, Min(0f)] private float dragActivationThresholdPixels = 8f;
         [SerializeField] private Vector2 pitchRange = new Vector2(4f, 74f);
         [SerializeField, Min(0.1f)] private float minimumDistance = 7f;
         [SerializeField, Min(0.1f)] private float maximumDistance = 50f;
         [SerializeField] private Vector2 verticalRange = new Vector2(-8f, 18f);
 
         private bool gestureActive;
-        private bool leftPressCandidate;
-        private bool rightPressCandidate;
-        private bool rotateDragActive;
-        private bool panDragActive;
-        private Vector2 leftPressPosition;
-        private Vector2 rightPressPosition;
 #if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX
         private CGPoint savedCursorPosition;
         private bool hasSavedCursorPosition;
@@ -76,9 +69,8 @@ namespace PillarsAbove
 
         private void HandleInput()
         {
-            UpdateMouseDragState();
-            var rotateGesture = rotateDragActive;
-            var panGesture = panDragActive || Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            var panGesture = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            var rotateGesture = Input.GetMouseButton(2) && !panGesture;
             var active = rotateGesture || panGesture;
             SetGestureCursor(active);
             if (rotateGesture)
@@ -111,56 +103,6 @@ namespace PillarsAbove
             if (Input.GetKey(KeyCode.Q)) targetHeight -= Time.deltaTime * keyboardVerticalSpeed;
             if (Input.GetKey(KeyCode.E)) targetHeight += Time.deltaTime * keyboardVerticalSpeed;
             targetHeight = Mathf.Clamp(targetHeight, verticalRange.x, verticalRange.y);
-        }
-
-        private void UpdateMouseDragState()
-        {
-            if (Input.GetMouseButtonDown(0))
-            {
-                leftPressCandidate = true;
-                rotateDragActive = false;
-                leftPressPosition = Input.mousePosition;
-                SaveCursorPosition();
-            }
-            if (Input.GetMouseButtonDown(1))
-            {
-                rightPressCandidate = true;
-                panDragActive = false;
-                rightPressPosition = Input.mousePosition;
-                SaveCursorPosition();
-            }
-
-            if (leftPressCandidate && Input.GetMouseButton(0) &&
-                Vector2.Distance(leftPressPosition, Input.mousePosition) > dragActivationThresholdPixels)
-            {
-                leftPressCandidate = false;
-                rotateDragActive = true;
-            }
-            if (rightPressCandidate && Input.GetMouseButton(1) &&
-                Vector2.Distance(rightPressPosition, Input.mousePosition) > dragActivationThresholdPixels)
-            {
-                rightPressCandidate = false;
-                panDragActive = true;
-            }
-
-            if (Input.GetMouseButtonUp(0))
-            {
-                if (!rotateDragActive && !gestureActive)
-                {
-                    ClearSavedCursorPosition();
-                }
-                leftPressCandidate = false;
-                rotateDragActive = false;
-            }
-            if (Input.GetMouseButtonUp(1))
-            {
-                if (!panDragActive && !gestureActive)
-                {
-                    ClearSavedCursorPosition();
-                }
-                rightPressCandidate = false;
-                panDragActive = false;
-            }
         }
 
         private void UpdateCameraTransform()

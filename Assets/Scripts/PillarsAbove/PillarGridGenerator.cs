@@ -29,20 +29,18 @@ namespace PillarsAbove
         [SerializeField, Min(1f)] private float pillarHeightMultiplier = 10f;
         [SerializeField] private float waterHeight = -3f;
         [SerializeField, Min(1)] private int pillarVerticalBands = 36;
-        [SerializeField, Range(0.01f, 2f)] private float pillarVisibilityCameraMoveThreshold = 0.25f;
-        [SerializeField, Range(0.1f, 10f)] private float pillarVisibilityCameraAngleThreshold = 1.5f;
         [SerializeField, Min(1)] private int waterTileRepeat = 11;
         [SerializeField, Min(0)] private int waterUniformRelaxationIterations = 36;
         [SerializeField, Range(0f, 1f)] private float waterUniformRelaxationStrength = 0.24f;
-        [SerializeField, Range(0.01f, 0.35f)] private float waterUniformIrregularity = 0.16f;
+        [SerializeField, Range(0.01f, 0.35f)] private float waterUniformIrregularity = 0.22f;
         [SerializeField, Range(0.2f, 0.95f)] private float waterUniformMinimumEdgeRatio = 0.58f;
         [SerializeField, Range(1.1f, 4f)] private float waterUniformMaximumAreaRatio = 2.15f;
         [SerializeField, Min(0)] private int waterEdgeLengthRelaxationIterations = 24;
         [SerializeField, Range(0f, 1f)] private float waterEdgeLengthRelaxationStrength = 0.42f;
         [SerializeField, Min(0)] private int waterAngleRelaxationIterations = 30;
         [SerializeField, Range(0f, 1f)] private float waterAngleRelaxationStrength = 0.45f;
-        [SerializeField, Range(1f, 89f)] private float waterMinimumCornerAngle = 70f;
-        [SerializeField, Range(91f, 179f)] private float waterMaximumCornerAngle = 110f;
+        [SerializeField, Range(1f, 89f)] private float waterMinimumCornerAngle = 60f;
+        [SerializeField, Range(91f, 179f)] private float waterMaximumCornerAngle = 120f;
         [SerializeField, Range(0f, 1f)] private float waterMinimumEdgeRatio = 0.75f;
         [Tooltip("Only relaxes grid corners sharper than this angle; all other cells keep their generated shape.")]
         [SerializeField, Range(30f, 89f)] private float acuteCornerMinimumAngle = 55f;
@@ -57,7 +55,6 @@ namespace PillarsAbove
         [SerializeField, Min(0.001f)] private float pillarGridLineWidth = 0.018f;
         [SerializeField] private Color pillarHighlightGridColor = new Color(1f, 1f, 1f, 0.45f);
         [SerializeField, Min(0.001f)] private float pillarHighlightGridLineWidth = 0.012f;
-        [SerializeField] private Color terrainPlacementColor = new Color(0.42f, 0.39f, 0.34f, 1f);
         [SerializeField] private Color buildingPlacementColor = new Color(0.82f, 0.82f, 0.78f, 1f);
         [SerializeField] private Color occupiedTileVisualColor = new Color(0.98f, 0.88f, 0.50f, 1f);
         [SerializeField, Min(0.001f)] private float placementSurfaceOffset = 0.025f;
@@ -81,14 +78,12 @@ namespace PillarsAbove
         private readonly HashSet<int> seamVertexIds = new HashSet<int>();
         private readonly List<Vector2Int> seamEdges = new List<Vector2Int>();
         private readonly List<Vector3> seamOutwardNormals = new List<Vector3>();
-        private readonly List<int> seamEdgePillarQuadIndices = new List<int>();
         private TownscaperGridData gridData;
         private Transform generatedRoot;
         private Material pillarMaterial;
         private Material pillarGridMaterial;
         private Material pillarHighlightGridMaterial;
         private Mesh pillarMesh;
-        private Mesh pillarVisibleMesh;
         private Mesh pillarGridMesh;
         private Mesh pillarHighlightGridMesh;
         private GameObject pillarSurfaceObject;
@@ -100,28 +95,23 @@ namespace PillarsAbove
         private float globalHighlightUntil;
         private Bounds cachedBaseWaterTileBounds;
         private bool hasCachedBaseWaterTileBounds;
-        private PlacementMode placementMode = PlacementMode.Building;
 #if UNITY_EDITOR
         private bool editorTestUseSurfacePlanesForNextBuildingVisual;
 #endif
         private GameObject activeCellOutlineObject;
         private Mesh activeCellOutlineMesh;
         private Material activeCellOutlineMaterial;
-        private string activeCellOutlineCacheKey;
-        private string activeCellOutlineSourceKey;
-        private GeneratedPlacedCellSurface activeCellOutlinePlacedCell;
-        private int activeCellOutlineMeshQuadIndex = -1;
-        private bool activeCellOutlineHasPlacementCell;
-        private int activeCellOutlinePlacementQuadId;
-        private int activeCellOutlinePlacementTileX;
-        private int activeCellOutlinePlacementTileZ;
-        private int activeCellOutlinePlacementBand;
-        private bool activeCellOutlineIsPillar;
+        private readonly Vector3[] outlineStarts = new Vector3[4];
+        private readonly Vector3[] outlineEnds = new Vector3[4];
+        private readonly Vector3[] outlineNormals = new Vector3[4];
+        private readonly WorldLineMeshBuffers outlineBuffers = new WorldLineMeshBuffers();
+        private Collider outlinedCollider;
+        private GeneratedPlacedCellSurface outlinedPlacedCell;
+        private int outlinedQuadIndex = -1;
 #if UNITY_EDITOR
         private int editorTestActiveCellOutlineBuildCount;
 #endif
         private Transform placementRoot;
-        private Material terrainPlacementMaterial;
         private Material buildingPlacementMaterial;
         private Material occupiedTileVisualMaterial;
         private readonly Dictionary<string, GameObject> placedCells = new Dictionary<string, GameObject>();
@@ -132,25 +122,42 @@ namespace PillarsAbove
         private GameObject combinedBuildingVisualObject;
         private Mesh combinedBuildingVisualMesh;
         private Coroutine buildingVisualBatchCoroutine;
-        private Coroutine pillarBuildingTilesCoroutine;
-        private readonly Dictionary<string, GameObject> visiblePillarBuildingTileCells = new Dictionary<string, GameObject>();
-        private readonly Dictionary<string, string> visiblePillarBuildingTileCellSignatures = new Dictionary<string, string>();
+        private readonly List<MeshRenderer> batchedBuildingRenderers = new List<MeshRenderer>();
+        private readonly List<CombineInstance> buildingVisualCombines = new List<CombineInstance>();
+        private readonly List<MeshFilter> buildingVisualFilters = new List<MeshFilter>();
         private readonly BuildingTileV2Placement.TileCellContext pillarBuildingTileContext = new BuildingTileV2Placement.TileCellContext();
-        private GameObject combinedPillarBuildingTilesObject;
-        private Mesh combinedPillarBuildingTilesMesh;
-        private readonly HashSet<string> removedPillarBuildingTileCells = new HashSet<string>();
-        private Vector3 lastPillarVisibilityCameraPosition;
-        private Quaternion lastPillarVisibilityCameraRotation;
-        private bool hasPillarVisibilityCameraState;
-        private int pillarBuildingTileCellCount;
-        private int pillarBuildingTileBuildVersion;
+        private readonly Dictionary<int, BuildingTileV2Placement.FootprintSector[][]> placementFootprints =
+            new Dictionary<int, BuildingTileV2Placement.FootprintSector[][]>();
+        private readonly HashSet<Vector2Int> removedPillarBuildingTileCells = new HashSet<Vector2Int>();
         private bool pillarBuildingTileContextDirty = true;
-        private Vector2 leftMouseDownPosition;
-        private Vector2 rightMouseDownPosition;
-        private bool leftMouseCandidate;
-        private bool rightMouseCandidate;
         private readonly RaycastHit[] gridHitBuffer = new RaycastHit[512];
-        private const float ClickDragThresholdPixels = 8f;
+        private readonly List<PillarFace> pillarColliderFaces = new List<PillarFace>();
+        private int[,] pillarNeighbors;
+        private int[] gridBoundaryPartners;
+        private readonly Dictionary<ulong, List<Quad>> gridEdgeOwners = new Dictionary<ulong, List<Quad>>();
+
+        private struct PillarFace
+        {
+            public int QuadIndex;
+            public int Band;
+            public int FaceIndex;
+            public Vector3 A;
+            public Vector3 B;
+            public Vector3 C;
+            public Vector3 D;
+            public bool Forward;
+        }
+
+        // Faces follow the footprint winding: bottom, top, then the four footprint edges.
+        private static readonly int[][] PlacementFaceCorners =
+        {
+            new[] { 0, 1, 2, 3 },
+            new[] { 4, 5, 6, 7 },
+            new[] { 0, 1, 5, 4 },
+            new[] { 1, 2, 6, 5 },
+            new[] { 2, 3, 7, 6 },
+            new[] { 3, 0, 4, 7 }
+        };
         private static readonly int[,] PlacedCellFaceVertexIndices =
         {
             { 0, 1, 2, 3 },
@@ -161,26 +168,25 @@ namespace PillarsAbove
             { 20, 21, 22, 23 }
         };
 
-        private struct PillarBuildingTileRequest
+        private const int PillarMeshBandsPerChunk = 8;
+        private const float PillarMeshChunkSize = 8f;
+        private static readonly TileFace[] PillarSurfaceFaces =
         {
-            public Vector3[] Corners;
-            public string Key;
-        }
-        private static readonly int[][] UnifiedCellFaceCornerIndices =
-        {
-            new[] { 1, 2, 5, 6 },
-            new[] { 0, 3, 4, 7 },
-            new[] { 2, 3, 6, 7 },
-            new[] { 0, 1, 4, 5 },
-            new[] { 4, 5, 6, 7 },
-            new[] { 0, 1, 2, 3 }
+            TileFace.NegativeY, TileFace.PositiveY, TileFace.NegativeZ,
+            TileFace.PositiveX, TileFace.PositiveZ, TileFace.NegativeX
         };
 
-        private enum PlacementMode
+        private sealed class PillarSurfaceChunk
         {
-            Terrain,
-            Building
+            public Mesh Mesh;
+            public MeshRenderer Renderer;
+            public int SurfaceCellCount;
         }
+
+        private readonly Dictionary<Vector2Int, List<int>> pillarChunkFootprints = new Dictionary<Vector2Int, List<int>>();
+        private readonly Dictionary<Vector3Int, PillarSurfaceChunk> pillarSurfaceChunks = new Dictionary<Vector3Int, PillarSurfaceChunk>();
+        private Vector2Int[] pillarQuadChunkFootprint;
+        private BuildingTileV2Placement.SurfaceMeshBuilder pillarSurfaceBuilder;
 
         private struct AcuteCornerCandidate
         {
@@ -190,12 +196,12 @@ namespace PillarsAbove
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-        private static void BootstrapV2()
+        private static void Bootstrap()
         {
             var scene = SceneManager.GetActiveScene();
-            var isV2Scene = string.Equals(scene.name, "V2", StringComparison.Ordinal) ||
+            var isGridScene = string.Equals(scene.name, "SampleScene", StringComparison.Ordinal) ||
                 scene.path.IndexOf("Temp/__Backupscenes/", StringComparison.Ordinal) >= 0;
-            if (!isV2Scene || FindObjectOfType<PillarGridGenerator>() != null)
+            if (!isGridScene || FindObjectOfType<PillarGridGenerator>() != null)
             {
                 return;
             }
@@ -206,6 +212,18 @@ namespace PillarsAbove
 
         private void Awake()
         {
+            var sourceTiles = GameObject.Find("BuildingTiles");
+            if (sourceTiles != null)
+            {
+                sourceTiles.SetActive(false);
+            }
+
+            var camera = Camera.main;
+            if (camera != null && camera.GetComponent<V2OrbitCameraController>() == null)
+            {
+                camera.gameObject.AddComponent<V2OrbitCameraController>();
+            }
+
             ConfigureRealtimeLighting();
             Generate();
         }
@@ -216,31 +234,17 @@ namespace PillarsAbove
             DestroyRuntimeObject(pillarGridMaterial);
             DestroyRuntimeObject(pillarHighlightGridMaterial);
             DestroyRuntimeObject(activeCellOutlineMaterial);
-            DestroyRuntimeObject(terrainPlacementMaterial);
             DestroyRuntimeObject(buildingPlacementMaterial);
             DestroyRuntimeObject(occupiedTileVisualMaterial);
             DestroyRuntimeObject(pillarMesh);
-            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
-            {
-                DestroyRuntimeObject(pillarVisibleMesh);
-            }
             DestroyRuntimeObject(pillarGridMesh);
             DestroyRuntimeObject(pillarHighlightGridMesh);
             DestroyRuntimeObject(activeCellOutlineMesh);
             DestroyRuntimeObject(combinedBuildingVisualMesh);
-            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
-            if (pillarBuildingTilesCoroutine != null)
-            {
-                StopCoroutine(pillarBuildingTilesCoroutine);
-                pillarBuildingTilesCoroutine = null;
-            }
+            ClearPillarSurfaceChunks();
             if (combinedBuildingVisualObject != null)
             {
                 DestroyRuntimeObject(combinedBuildingVisualObject);
-            }
-            if (combinedPillarBuildingTilesObject != null)
-            {
-                DestroyRuntimeObject(combinedPillarBuildingTilesObject);
             }
             meshVertexCache.Clear();
         }
@@ -255,12 +259,10 @@ namespace PillarsAbove
                 yMax = yMin + 0.1f;
             }
 
-            // The lattice maps θ (0..2π) and y (yMin..yMax) onto the water/pillar plane with a single
-            // uniform world scale, so a cell reads square only when its y-step equals its θ-step.
-            // Balance the vertical level count to the ring count so tiles stay ~1:1 (well within the
-            // ±25% target) no matter how nodesPerRing or the y-extent are later tuned.
-            var thetaStep = Mathf.PI * 2f / nodesPerRing;
-            yLevels = Mathf.Max(3, Mathf.RoundToInt((yMax - yMin) / thetaStep) + 1);
+            // Start with roughly equilateral triangles before pairing and subdividing them.
+            var triangleRowHeight = Mathf.PI * 2f / nodesPerRing * Mathf.Sqrt(3f) * 0.5f;
+            // Use an even number of intervals so the stagger matches at both tiled boundaries.
+            yLevels = 2 * Mathf.Max(1, Mathf.RoundToInt((yMax - yMin) / (2f * triangleRowHeight))) + 1;
 
             if (waterGenerator == null)
             {
@@ -295,6 +297,8 @@ namespace PillarsAbove
             PartitionAfterRelaxation();
             ExtractSharedBoundaryEdges();
             FitPillarVerticalBandsToSurfaceCells();
+            IndexGridEdges();
+            IndexPlacementFootprints();
             ValidateTopologyAndSeam();
             BuildPillarMesh();
             waterGenerator.GenerateFrom(this, waterQuads);
@@ -433,7 +437,6 @@ namespace PillarsAbove
             seamVertexIds.Clear();
             seamEdges.Clear();
             seamOutwardNormals.Clear();
-            seamEdgePillarQuadIndices.Clear();
             var edgeFlags = new Dictionary<ulong, int>();
             var edgeVertices = new Dictionary<ulong, Vector2Int>();
             var pillarOwners = new Dictionary<ulong, Quad>();
@@ -447,7 +450,6 @@ namespace PillarsAbove
                 seamEdges.Add(edge);
                 var owner = pillarOwners[pair.Key];
                 seamOutwardNormals.Add(CalculateBoundaryOutwardNormal(edge, owner));
-                seamEdgePillarQuadIndices.Add(Mathf.Max(0, PillarQuads.IndexOf(owner)));
                 seamVertexIds.Add(edge.x);
                 seamVertexIds.Add(edge.y);
             }
@@ -1757,57 +1759,45 @@ namespace PillarsAbove
         {
             EnsureGeneratedRoot();
             var existing = generatedRoot.Find("Covered-Tile Pillar");
-            if (existing != null) DestroyRuntimeObject(existing.gameObject);
+            if (existing != null)
+            {
+                existing.gameObject.SetActive(false);
+                DestroyRuntimeObject(existing.gameObject);
+            }
             var existingBuildingTiles = generatedRoot.Find("Covered-Tile Pillar BuildingTiles");
-            if (existingBuildingTiles != null) DestroyRuntimeObject(existingBuildingTiles.gameObject);
-            visiblePillarBuildingTileCells.Clear();
-            visiblePillarBuildingTileCellSignatures.Clear();
+            if (existingBuildingTiles != null)
+            {
+                existingBuildingTiles.gameObject.SetActive(false);
+                DestroyRuntimeObject(existingBuildingTiles.gameObject);
+            }
+            ClearPillarSurfaceChunks();
             removedPillarBuildingTileCells.Clear();
             pillarBuildingTileContextDirty = true;
-            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
-            combinedPillarBuildingTilesMesh = null;
-            if (combinedPillarBuildingTilesObject != null)
-            {
-                DestroyRuntimeObject(combinedPillarBuildingTilesObject);
-                combinedPillarBuildingTilesObject = null;
-            }
             var existingLines = generatedRoot.Find("Covered-Tile Pillar Grid Lines");
             if (existingLines != null) DestroyRuntimeObject(existingLines.gameObject);
             var existingHighlightLines = generatedRoot.Find("Covered-Tile Pillar Highlight Grid Lines");
             if (existingHighlightLines != null) DestroyRuntimeObject(existingHighlightLines.gameObject);
             ClearOrphanedActiveCellOutlines();
             DestroyRuntimeObject(pillarMesh);
-            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
-            {
-                DestroyRuntimeObject(pillarVisibleMesh);
-            }
             DestroyRuntimeObject(pillarGridMesh);
             DestroyRuntimeObject(pillarHighlightGridMesh);
-            pillarVisibleMesh = null;
 
-            var surface = new GameObject("Covered-Tile Pillar", typeof(MeshFilter), typeof(MeshRenderer), typeof(MeshCollider), typeof(GeneratedGridClickSurface));
+            var surface = new GameObject("Covered-Tile Pillar", typeof(MeshCollider), typeof(GeneratedGridClickSurface));
             surface.transform.SetParent(generatedRoot, false);
             pillarSurfaceObject = surface;
+            IndexPillarNeighbors();
+            IndexInitialPillarColliderFaces();
             pillarMesh = BuildExtrudedPillarMesh();
-            var initialVisiblePillarMesh = BuildVisiblePillarCellMesh(Camera.main);
-            pillarVisibleMesh = initialVisiblePillarMesh;
-            surface.GetComponent<MeshFilter>().sharedMesh = pillarVisibleMesh != null ? pillarVisibleMesh : pillarMesh;
             surface.GetComponent<MeshCollider>().sharedMesh = pillarMesh;
             surface.GetComponent<GeneratedGridClickSurface>().Initialize(this, true);
-            hasPillarVisibilityCameraState = false;
             if (pillarMaterial == null)
             {
                 pillarMaterial = CreatePillarMaterial("Generated Pillar Grid", pillarColor);
             }
-            var pillarRenderer = surface.GetComponent<MeshRenderer>();
-            pillarRenderer.sharedMaterial = pillarMaterial;
-            pillarRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            pillarRenderer.receiveShadows = false;
-            pillarRenderer.enabled = false;
-
             pillarBuildingTilesObject = new GameObject("Covered-Tile Pillar BuildingTiles");
             pillarBuildingTilesObject.transform.SetParent(generatedRoot, false);
-            RequestVisiblePillarBuildingTileRebuild(Camera.main);
+            BuildPillarSurfaceChunks();
+            RebuildPillarBuildingTileContext();
 
             var gridLines = new GameObject("Covered-Tile Pillar Grid Lines", typeof(MeshFilter), typeof(MeshRenderer));
             gridLines.transform.SetParent(generatedRoot, false);
@@ -1843,596 +1833,238 @@ namespace PillarsAbove
             highlightLines.SetActive(false);
         }
 
-        private Mesh BuildExtrudedPillarMesh()
+        private void IndexPillarNeighbors()
         {
-            var sideQuadCount = seamEdges.Count * pillarVerticalBands;
-            var quadCount = sideQuadCount + PillarQuads.Count;
-            var mesh = new Mesh { name = "Covered-Tile Extruded Pillar" };
-            var meshVertices = new Vector3[quadCount * 4];
-            var triangles = new int[quadCount * 6];
-            var outputQuad = 0;
-
-            for (var edgeIndex = 0; edgeIndex < seamEdges.Count; edgeIndex++)
-            {
-                var edge = seamEdges[edgeIndex];
-                var waterA = MapWaterVertex(Vertices[edge.x]);
-                var waterB = MapWaterVertex(Vertices[edge.y]);
-                for (var band = 0; band < pillarVerticalBands; band++)
-                {
-                    var ownerQuadIndex = edgeIndex < seamEdgePillarQuadIndices.Count ? seamEdgePillarQuadIndices[edgeIndex] : -1;
-                    if (removedPillarBuildingTileCells.Contains(BuildPillarSolidCellKey(ownerQuadIndex, band)))
-                    {
-                        continue;
-                    }
-
-                    var lower = (float)band / pillarVerticalBands;
-                    var upper = (float)(band + 1) / pillarVerticalBands;
-                    var lowerHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, lower);
-                    var upperHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, upper);
-                    WriteSurfaceQuad(
-                        meshVertices,
-                        triangles,
-                        outputQuad++,
-                        waterA + transform.up * (lowerHeight - waterHeight),
-                        waterB + transform.up * (lowerHeight - waterHeight),
-                        waterB + transform.up * (upperHeight - waterHeight),
-                        waterA + transform.up * (upperHeight - waterHeight),
-                        seamOutwardNormals[edgeIndex]);
-                }
-            }
-
+            pillarNeighbors = new int[PillarQuads.Count, 4];
+            var edges = new Dictionary<ulong, Vector2Int>();
             for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
             {
-                if (removedPillarBuildingTileCells.Contains(BuildPillarSolidCellKey(quadIndex, pillarVerticalBands - 1)))
-                {
-                    continue;
-                }
-
                 var quad = PillarQuads[quadIndex];
-                WriteSurfaceQuad(
-                    meshVertices,
-                    triangles,
-                    outputQuad++,
-                    MapPillarTopVertex(Vertices[quad.A]),
-                    MapPillarTopVertex(Vertices[quad.B]),
-                    MapPillarTopVertex(Vertices[quad.C]),
-                    MapPillarTopVertex(Vertices[quad.D]),
-                    transform.up);
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    pillarNeighbors[quadIndex, edge] = -1;
+                    var key = EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4));
+                    if (edges.TryGetValue(key, out var other))
+                    {
+                        pillarNeighbors[quadIndex, edge] = other.x;
+                        pillarNeighbors[other.x, other.y] = quadIndex;
+                    }
+                    else
+                    {
+                        edges.Add(key, new Vector2Int(quadIndex, edge));
+                    }
+                }
+            }
+        }
+
+        private bool IsSolidPillarCell(int quadIndex, int band)
+        {
+            return quadIndex >= 0 && band >= 0 && band < pillarVerticalBands &&
+                !removedPillarBuildingTileCells.Contains(new Vector2Int(quadIndex, band));
+        }
+
+        private void IndexInitialPillarColliderFaces()
+        {
+            pillarColliderFaces.Clear();
+            var topBand = pillarVerticalBands - 1;
+            for (var quad = 0; quad < PillarQuads.Count; quad++)
+            for (var band = 0; band < pillarVerticalBands; band++)
+            {
+                if (band == topBand) AddPillarColliderFace(quad, band, 1);
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    if (pillarNeighbors[quad, edge] < 0) AddPillarColliderFace(quad, band, edge + 2);
+                }
+            }
+        }
+
+        private void AddPillarColliderFace(int quad, int band, int face)
+        {
+            TryBuildUnifiedCellCorners(PillarQuads[quad], 0, 0, band, false, out var corners);
+            var indices = PlacementFaceCorners[face];
+            var a = corners[indices[0]];
+            var b = corners[indices[1]];
+            var c = corners[indices[2]];
+            var d = corners[indices[3]];
+            var normal = CalculateUnifiedCellFaceNormal(corners, face);
+            pillarColliderFaces.Add(new PillarFace
+            {
+                QuadIndex = quad,
+                Band = band,
+                FaceIndex = face,
+                A = generatedRoot.InverseTransformPoint(a),
+                B = generatedRoot.InverseTransformPoint(b),
+                C = generatedRoot.InverseTransformPoint(c),
+                D = generatedRoot.InverseTransformPoint(d),
+                Forward = Vector3.Dot(Vector3.Cross(b - a, d - a), normal) >= 0f
+            });
+        }
+
+        private void UpdatePillarColliderFacesAfterCarve(int quad, int band)
+        {
+            pillarColliderFaces.RemoveAll(face => face.QuadIndex == quad && face.Band == band);
+            if (IsSolidPillarCell(quad, band - 1)) AddPillarColliderFace(quad, band - 1, 1);
+            if (IsSolidPillarCell(quad, band + 1)) AddPillarColliderFace(quad, band + 1, 0);
+
+            for (var edge = 0; edge < 4; edge++)
+            {
+                var neighbor = pillarNeighbors[quad, edge];
+                if (!IsSolidPillarCell(neighbor, band)) continue;
+                for (var opposite = 0; opposite < 4; opposite++)
+                {
+                    if (pillarNeighbors[neighbor, opposite] == quad)
+                        AddPillarColliderFace(neighbor, band, opposite + 2);
+                }
+            }
+        }
+
+        private Mesh BuildExtrudedPillarMesh()
+        {
+            var mesh = new Mesh
+            {
+                name = "Covered-Tile Extruded Pillar",
+                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
+            };
+            var vertices = new Vector3[pillarColliderFaces.Count * 4];
+            var triangles = new int[pillarColliderFaces.Count * 6];
+            for (var index = 0; index < pillarColliderFaces.Count; index++)
+            {
+                var face = pillarColliderFaces[index];
+                var vertexBase = index * 4;
+                vertices[vertexBase] = face.A;
+                vertices[vertexBase + 1] = face.B;
+                vertices[vertexBase + 2] = face.C;
+                vertices[vertexBase + 3] = face.D;
+                var triangleBase = index * 6;
+                triangles[triangleBase] = vertexBase;
+                triangles[triangleBase + 1] = face.Forward ? vertexBase + 1 : vertexBase + 2;
+                triangles[triangleBase + 2] = face.Forward ? vertexBase + 2 : vertexBase + 1;
+                triangles[triangleBase + 3] = vertexBase;
+                triangles[triangleBase + 4] = face.Forward ? vertexBase + 2 : vertexBase + 3;
+                triangles[triangleBase + 5] = face.Forward ? vertexBase + 3 : vertexBase + 2;
             }
 
-            mesh.vertices = meshVertices;
+            mesh.vertices = vertices;
             mesh.triangles = triangles;
             mesh.RecalculateNormals();
             mesh.RecalculateBounds();
             return mesh;
         }
 
-        private void WriteSurfaceQuad(
-            Vector3[] outputVertices,
-            int[] outputTriangles,
-            int quadIndex,
-            Vector3 a,
-            Vector3 b,
-            Vector3 c,
-            Vector3 d,
-            Vector3 desiredNormal)
+        private void ClearPillarSurfaceChunks()
         {
-            var vertexBase = quadIndex * 4;
-            outputVertices[vertexBase] = generatedRoot.InverseTransformPoint(a);
-            outputVertices[vertexBase + 1] = generatedRoot.InverseTransformPoint(b);
-            outputVertices[vertexBase + 2] = generatedRoot.InverseTransformPoint(c);
-            outputVertices[vertexBase + 3] = generatedRoot.InverseTransformPoint(d);
-            var forward = Vector3.Dot(Vector3.Cross(b - a, d - a), desiredNormal) >= 0f;
-            var triangleBase = quadIndex * 6;
-            outputTriangles[triangleBase] = vertexBase;
-            outputTriangles[triangleBase + 1] = forward ? vertexBase + 1 : vertexBase + 2;
-            outputTriangles[triangleBase + 2] = forward ? vertexBase + 2 : vertexBase + 1;
-            outputTriangles[triangleBase + 3] = vertexBase;
-            outputTriangles[triangleBase + 4] = forward ? vertexBase + 2 : vertexBase + 3;
-            outputTriangles[triangleBase + 5] = forward ? vertexBase + 3 : vertexBase + 2;
+            foreach (var chunk in pillarSurfaceChunks.Values)
+            {
+                DestroyRuntimeObject(chunk.Mesh);
+            }
+            pillarSurfaceChunks.Clear();
+            pillarChunkFootprints.Clear();
         }
 
-        private void UpdateVisiblePillarCells()
+        private void BuildPillarSurfaceChunks()
         {
-            if (pillarSurfaceObject == null || pillarMesh == null)
+            pillarSurfaceBuilder = new BuildingTileV2Placement.SurfaceMeshBuilder();
+            pillarQuadChunkFootprint = new Vector2Int[PillarQuads.Count];
+            for (var index = 0; index < PillarQuads.Count; index++)
             {
-                return;
-            }
-
-            var camera = Camera.main;
-            if (camera == null)
-            {
-                return;
-            }
-
-            var cameraTransform = camera.transform;
-            if (hasPillarVisibilityCameraState &&
-                Vector3.SqrMagnitude(lastPillarVisibilityCameraPosition - cameraTransform.position) <
-                pillarVisibilityCameraMoveThreshold * pillarVisibilityCameraMoveThreshold &&
-                Quaternion.Angle(lastPillarVisibilityCameraRotation, cameraTransform.rotation) < pillarVisibilityCameraAngleThreshold)
-            {
-                return;
-            }
-
-            lastPillarVisibilityCameraPosition = cameraTransform.position;
-            lastPillarVisibilityCameraRotation = cameraTransform.rotation;
-            hasPillarVisibilityCameraState = true;
-
-            var mesh = BuildVisiblePillarCellMesh(camera);
-            if (pillarVisibleMesh != null && pillarVisibleMesh != pillarMesh)
-            {
-                DestroyRuntimeObject(pillarVisibleMesh);
-            }
-            pillarVisibleMesh = mesh;
-            var filter = pillarSurfaceObject.GetComponent<MeshFilter>();
-            if (filter != null)
-            {
-                filter.sharedMesh = pillarVisibleMesh != null ? pillarVisibleMesh : pillarMesh;
-            }
-            RequestVisiblePillarBuildingTileRebuild(camera);
-        }
-
-        private Mesh BuildVisiblePillarCellMesh(Camera camera)
-        {
-            if (generatedRoot == null)
-            {
-                return null;
-            }
-
-            var vertices = new List<Vector3>();
-            var triangles = new List<int>();
-            var planes = camera != null ? GeometryUtility.CalculateFrustumPlanes(camera) : null;
-            var cameraPosition = camera != null ? camera.transform.position : Vector3.zero;
-
-            for (var edgeIndex = 0; edgeIndex < seamEdges.Count; edgeIndex++)
-            {
-                var edge = seamEdges[edgeIndex];
-                var waterA = MapWaterVertex(Vertices[edge.x]);
-                var waterB = MapWaterVertex(Vertices[edge.y]);
-                var normal = seamOutwardNormals[edgeIndex].sqrMagnitude > 0.000001f
-                    ? seamOutwardNormals[edgeIndex].normalized
-                    : Vector3.forward;
-                for (var band = 0; band < pillarVerticalBands; band++)
+                var center = transform.InverseTransformPoint(MapWaterVertex(PillarQuads[index].Centroid));
+                var footprint = new Vector2Int(
+                    Mathf.FloorToInt(center.x / PillarMeshChunkSize),
+                    Mathf.FloorToInt(center.z / PillarMeshChunkSize));
+                pillarQuadChunkFootprint[index] = footprint;
+                if (!pillarChunkFootprints.TryGetValue(footprint, out var indices))
                 {
-                    var ownerQuadIndex = edgeIndex < seamEdgePillarQuadIndices.Count ? seamEdgePillarQuadIndices[edgeIndex] : -1;
-                    var key = BuildPillarSolidCellKey(ownerQuadIndex, band);
-                    if (removedPillarBuildingTileCells.Contains(key))
+                    indices = new List<int>();
+                    pillarChunkFootprints.Add(footprint, indices);
+                }
+                indices.Add(index);
+            }
+
+            foreach (var footprint in pillarChunkFootprints.Keys)
+            {
+                for (var band = 0; band < pillarVerticalBands; band += PillarMeshBandsPerChunk)
+                {
+                    BuildPillarSurfaceChunk(new Vector3Int(footprint.x, band / PillarMeshBandsPerChunk, footprint.y));
+                }
+            }
+        }
+
+        private void RefreshPillarSurfaceChunks(int quad, int band)
+        {
+            var changed = new HashSet<Vector3Int>();
+            AddChunk(quad, band);
+            AddChunk(quad, band - 1);
+            AddChunk(quad, band + 1);
+            for (var edge = 0; edge < 4; edge++)
+            {
+                AddChunk(pillarNeighbors[quad, edge], band);
+            }
+            foreach (var key in changed) BuildPillarSurfaceChunk(key);
+
+            void AddChunk(int index, int targetBand)
+            {
+                if (index < 0 || targetBand < 0 || targetBand >= pillarVerticalBands) return;
+                var footprint = pillarQuadChunkFootprint[index];
+                changed.Add(new Vector3Int(footprint.x, targetBand / PillarMeshBandsPerChunk, footprint.y));
+            }
+        }
+
+        private void BuildPillarSurfaceChunk(Vector3Int key)
+        {
+            var firstBand = key.y * PillarMeshBandsPerChunk;
+            var lastBand = Mathf.Min(firstBand + PillarMeshBandsPerChunk, pillarVerticalBands);
+            var indices = pillarChunkFootprints[new Vector2Int(key.x, key.z)];
+            var worldToLocal = pillarBuildingTilesObject.transform.worldToLocalMatrix;
+            var surfaceCellCount = 0;
+            foreach (var quad in indices)
+            {
+                for (var band = firstBand; band < lastBand; band++)
+                {
+                    if (!IsSolidPillarCell(quad, band)) continue;
+
+                    var exposed = TileFace.None;
+                    var carved = TileFace.None;
+                    for (var face = 0; face < PillarSurfaceFaces.Length; face++)
                     {
-                        continue;
+                        var neighborQuad = face < 2 ? quad : pillarNeighbors[quad, face - 2];
+                        var neighborBand = face == 0 ? band - 1 : face == 1 ? band + 1 : band;
+                        if (IsSolidPillarCell(neighborQuad, neighborBand)) continue;
+                        exposed |= PillarSurfaceFaces[face];
+                        if (removedPillarBuildingTileCells.Contains(new Vector2Int(neighborQuad, neighborBand)))
+                        {
+                            carved |= PillarSurfaceFaces[face];
+                        }
                     }
+                    if (exposed == TileFace.None) continue;
 
-                    var lower = (float)band / pillarVerticalBands;
-                    var upper = (float)(band + 1) / pillarVerticalBands;
-                    var lowerHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, lower);
-                    var upperHeight = Mathf.Lerp(PillarBottomHeight, PillarTopHeight, upper);
-                    var a = waterA + transform.up * (lowerHeight - waterHeight);
-                    var b = waterB + transform.up * (lowerHeight - waterHeight);
-                    var c = waterB + transform.up * (upperHeight - waterHeight);
-                    var d = waterA + transform.up * (upperHeight - waterHeight);
-                    if (!PillarCellVisibleToCamera(planes, cameraPosition, a, b, c, d, normal, true))
+                    var corners = BuildPillarSolidCellCorners(PillarQuads[quad], band);
+                    for (var index = 0; index < corners.Length; index++)
                     {
-                        continue;
+                        corners[index] = worldToLocal.MultiplyPoint3x4(corners[index]);
                     }
-
-                    AppendSurfaceQuad(vertices, triangles, a, b, c, d, normal);
+                    pillarSurfaceBuilder.AppendCell(corners, exposed, carved);
+                    surfaceCellCount++;
                 }
             }
 
-            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
+            if (!pillarSurfaceChunks.TryGetValue(key, out var chunk))
             {
-                var key = BuildPillarSolidCellKey(quadIndex, pillarVerticalBands - 1);
-                if (removedPillarBuildingTileCells.Contains(key))
-                {
-                    continue;
-                }
-
-                var quad = PillarQuads[quadIndex];
-                var a = MapPillarTopVertex(Vertices[quad.A]);
-                var b = MapPillarTopVertex(Vertices[quad.B]);
-                var c = MapPillarTopVertex(Vertices[quad.C]);
-                var d = MapPillarTopVertex(Vertices[quad.D]);
-                if (!PillarCellVisibleToCamera(planes, cameraPosition, a, b, c, d, transform.up, false))
-                {
-                    continue;
-                }
-
-                AppendSurfaceQuad(vertices, triangles, a, b, c, d, transform.up);
+                if (surfaceCellCount == 0) return;
+                var name = "Pillar Surface " + key;
+                var visual = new GameObject(name, typeof(MeshFilter), typeof(MeshRenderer));
+                visual.transform.SetParent(pillarBuildingTilesObject.transform, false);
+                var mesh = new Mesh { name = name, indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+                visual.GetComponent<MeshFilter>().sharedMesh = mesh;
+                var renderer = visual.GetComponent<MeshRenderer>();
+                renderer.sharedMaterial = pillarMaterial;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                renderer.receiveShadows = true;
+                chunk = new PillarSurfaceChunk { Mesh = mesh, Renderer = renderer };
+                pillarSurfaceChunks.Add(key, chunk);
             }
-
-            if (vertices.Count == 0)
-            {
-                return null;
-            }
-
-            var mesh = new Mesh
-            {
-                name = "Visible Covered-Tile Pillar Cells",
-                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
-            };
-            mesh.SetVertices(vertices);
-            mesh.SetTriangles(triangles, 0);
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
-        private void RequestVisiblePillarBuildingTileRebuild(Camera camera)
-        {
-            if (pillarBuildingTilesObject == null)
-            {
-                return;
-            }
-
-            InvalidatePillarBuildingTileBatch();
-            var requests = CollectPillarBuildingTileRequests(camera, camera != null);
-            pillarBuildingTileBuildVersion++;
-            if (pillarBuildingTilesCoroutine != null)
-            {
-                StopCoroutine(pillarBuildingTilesCoroutine);
-                pillarBuildingTilesCoroutine = null;
-            }
-            if (Application.isPlaying)
-            {
-                pillarBuildingTilesCoroutine = StartCoroutine(RebuildVisiblePillarBuildingTilesOverFrames(
-                    requests,
-                    pillarBuildingTileBuildVersion));
-            }
-            else
-            {
-                RebuildVisiblePillarBuildingTilesImmediate(requests);
-            }
-        }
-
-        private void RebuildVisiblePillarBuildingTilesImmediate(List<PillarBuildingTileRequest> requests)
-        {
-            if (pillarBuildingTilesObject == null)
-            {
-                return;
-            }
-
-            RebuildPillarBuildingTileContext();
-            var desired = BuildPillarBuildingTileRequestMap(requests);
-            var existingKeys = new List<string>(visiblePillarBuildingTileCells.Keys);
-            for (var index = 0; index < existingKeys.Count; index++)
-            {
-                var key = existingKeys[index];
-                if (desired.ContainsKey(key))
-                {
-                    continue;
-                }
-
-                if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
-                {
-                    DestroyRuntimeObject(cell);
-                }
-                visiblePillarBuildingTileCells.Remove(key);
-                visiblePillarBuildingTileCellSignatures.Remove(key);
-            }
-
-            var material = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
-            for (var index = 0; index < requests.Count; index++)
-            {
-                var request = requests[index];
-                var signature = BuildingTiles.BuildingTileV2Placement.BuildContextualCellSignature(
-                    request.Corners,
-                    request.Key,
-                    pillarBuildingTileContext,
-                    out var hasVisibleTile);
-                if (!hasVisibleTile)
-                {
-                    if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var emptyOldCell) && emptyOldCell != null)
-                    {
-                        DestroyRuntimeObject(emptyOldCell);
-                    }
-                    visiblePillarBuildingTileCells.Remove(request.Key);
-                    visiblePillarBuildingTileCellSignatures.Remove(request.Key);
-                    continue;
-                }
-                if (visiblePillarBuildingTileCells.ContainsKey(request.Key) &&
-                    visiblePillarBuildingTileCellSignatures.TryGetValue(request.Key, out var existingSignature) &&
-                    string.Equals(existingSignature, signature, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var oldCell) && oldCell != null)
-                {
-                    DestroyRuntimeObject(oldCell);
-                }
-                visiblePillarBuildingTileCells.Remove(request.Key);
-                visiblePillarBuildingTileCellSignatures.Remove(request.Key);
-                SpawnPillarBuildingTileCell(request, material);
-                visiblePillarBuildingTileCellSignatures[request.Key] = signature;
-            }
-            pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
-            RebuildPillarBuildingTileBatch();
-        }
-
-        private IEnumerator RebuildVisiblePillarBuildingTilesOverFrames(
-            List<PillarBuildingTileRequest> requests,
-            int buildVersion)
-        {
-            if (pillarBuildingTilesObject == null)
-            {
-                yield break;
-            }
-
-            RebuildPillarBuildingTileContext();
-            var desired = BuildPillarBuildingTileRequestMap(requests);
-            var existingKeys = new List<string>(visiblePillarBuildingTileCells.Keys);
-            var removedThisFrame = 0;
-            for (var index = 0; index < existingKeys.Count; index++)
-            {
-                if (buildVersion != pillarBuildingTileBuildVersion || pillarBuildingTilesObject == null)
-                {
-                    yield break;
-                }
-
-                var key = existingKeys[index];
-                if (desired.ContainsKey(key))
-                {
-                    continue;
-                }
-
-                if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
-                {
-                    DestroyRuntimeObject(cell);
-                }
-                visiblePillarBuildingTileCells.Remove(key);
-                visiblePillarBuildingTileCellSignatures.Remove(key);
-                removedThisFrame++;
-                if (removedThisFrame >= 8)
-                {
-                    removedThisFrame = 0;
-                    pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
-                    yield return null;
-                }
-            }
-
-            var material = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
-            const int cellsPerFrame = 24;
-            var spawnedThisFrame = 0;
-            for (var index = 0; index < requests.Count; index++)
-            {
-                if (buildVersion != pillarBuildingTileBuildVersion || pillarBuildingTilesObject == null)
-                {
-                    yield break;
-                }
-
-                var request = requests[index];
-                var signature = BuildingTiles.BuildingTileV2Placement.BuildContextualCellSignature(
-                    request.Corners,
-                    request.Key,
-                    pillarBuildingTileContext,
-                    out var hasVisibleTile);
-                if (!hasVisibleTile)
-                {
-                    if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var emptyOldCell) && emptyOldCell != null)
-                    {
-                        DestroyRuntimeObject(emptyOldCell);
-                    }
-                    visiblePillarBuildingTileCells.Remove(request.Key);
-                    visiblePillarBuildingTileCellSignatures.Remove(request.Key);
-                    continue;
-                }
-                if (visiblePillarBuildingTileCells.ContainsKey(request.Key) &&
-                    visiblePillarBuildingTileCellSignatures.TryGetValue(request.Key, out var existingSignature) &&
-                    string.Equals(existingSignature, signature, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (visiblePillarBuildingTileCells.TryGetValue(request.Key, out var oldCell) && oldCell != null)
-                {
-                    DestroyRuntimeObject(oldCell);
-                }
-                visiblePillarBuildingTileCells.Remove(request.Key);
-                visiblePillarBuildingTileCellSignatures.Remove(request.Key);
-                SpawnPillarBuildingTileCell(request, material);
-                visiblePillarBuildingTileCellSignatures[request.Key] = signature;
-                spawnedThisFrame++;
-                if (spawnedThisFrame >= cellsPerFrame)
-                {
-                    spawnedThisFrame = 0;
-                    pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
-                    yield return null;
-                }
-            }
-
-            if (buildVersion == pillarBuildingTileBuildVersion)
-            {
-                pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
-                pillarBuildingTilesCoroutine = null;
-                RebuildPillarBuildingTileBatch();
-            }
-        }
-
-        private Dictionary<string, PillarBuildingTileRequest> BuildPillarBuildingTileRequestMap(List<PillarBuildingTileRequest> requests)
-        {
-            var result = new Dictionary<string, PillarBuildingTileRequest>();
-            for (var index = 0; index < requests.Count; index++)
-            {
-                result[requests[index].Key] = requests[index];
-            }
-            return result;
-        }
-
-        private List<PillarBuildingTileRequest> CollectPillarBuildingTileRequests(Camera camera, bool visibleOnly)
-        {
-            var visibleCells = new HashSet<Vector2Int>();
-            var edgeUseCounts = BuildPillarEdgeUseCounts();
-            var planes = camera != null ? GeometryUtility.CalculateFrustumPlanes(camera) : null;
-            var cameraPosition = camera != null ? camera.transform.position : Vector3.zero;
-
-            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
-            {
-                var quad = PillarQuads[quadIndex];
-                for (var band = 0; band < pillarVerticalBands; band++)
-                {
-                    var key = BuildPillarSolidCellKey(quadIndex, band);
-                    if (removedPillarBuildingTileCells.Contains(key))
-                    {
-                        continue;
-                    }
-
-                    var corners = BuildPillarSolidCellCorners(quad, band);
-                    if (visibleOnly && !PillarSolidCellVisibleToCamera(quad, band, corners, edgeUseCounts, planes, cameraPosition))
-                    {
-                        continue;
-                    }
-
-                    visibleCells.Add(new Vector2Int(quadIndex, band));
-                }
-            }
-
-            var requests = new Dictionary<string, PillarBuildingTileRequest>();
-            foreach (var cell in visibleCells)
-            {
-                if (cell.x < 0 || cell.x >= PillarQuads.Count || cell.y < 0 || cell.y >= pillarVerticalBands)
-                {
-                    continue;
-                }
-
-                var key = BuildPillarSolidCellKey(cell.x, cell.y);
-                if (removedPillarBuildingTileCells.Contains(key))
-                {
-                    continue;
-                }
-
-                requests[key] = new PillarBuildingTileRequest
-                {
-                    Corners = BuildPillarSolidCellCorners(PillarQuads[cell.x], cell.y),
-                    Key = key
-                };
-            }
-
-            return new List<PillarBuildingTileRequest>(requests.Values);
-        }
-
-        private void SpawnPillarBuildingTileCell(PillarBuildingTileRequest request, Material material)
-        {
-            if (removedPillarBuildingTileCells.Contains(request.Key))
-            {
-                return;
-            }
-
-            var cell = BuildingTiles.BuildingTileV2Placement.SpawnContextualOctantCell(
-                pillarBuildingTilesObject.transform,
-                request.Corners,
-                material,
-                "Pillar BuildingTile Cell " + pillarBuildingTileCellCount,
-                request.Key,
-                pillarBuildingTileContext);
-            if (cell != null)
-            {
-                visiblePillarBuildingTileCells[request.Key] = cell;
-                pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
-            }
-        }
-
-        private void InvalidatePillarBuildingTileBatch()
-        {
-            SetIndividualPillarBuildingTileRenderersEnabled(true);
-            if (combinedPillarBuildingTilesObject != null)
-            {
-                combinedPillarBuildingTilesObject.SetActive(false);
-            }
-        }
-
-        private void RebuildPillarBuildingTileBatch()
-        {
-            if (pillarBuildingTilesObject == null || visiblePillarBuildingTileCells.Count == 0)
-            {
-                DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
-                combinedPillarBuildingTilesMesh = null;
-                if (combinedPillarBuildingTilesObject != null)
-                {
-                    combinedPillarBuildingTilesObject.SetActive(false);
-                }
-                return;
-            }
-
-            var combines = new List<CombineInstance>();
-            foreach (var entry in visiblePillarBuildingTileCells)
-            {
-                var cell = entry.Value;
-                if (cell == null)
-                {
-                    continue;
-                }
-
-                var filters = cell.GetComponentsInChildren<MeshFilter>(true);
-                for (var index = 0; index < filters.Length; index++)
-                {
-                    var filter = filters[index];
-                    var mesh = filter != null ? filter.sharedMesh : null;
-                    if (mesh == null || mesh.vertexCount == 0)
-                    {
-                        continue;
-                    }
-
-                    combines.Add(new CombineInstance
-                    {
-                        mesh = mesh,
-                        transform = pillarBuildingTilesObject.transform.worldToLocalMatrix * filter.transform.localToWorldMatrix
-                    });
-                }
-            }
-
-            DestroyRuntimeObject(combinedPillarBuildingTilesMesh);
-            combinedPillarBuildingTilesMesh = null;
-            if (combines.Count == 0)
-            {
-                if (combinedPillarBuildingTilesObject != null)
-                {
-                    combinedPillarBuildingTilesObject.SetActive(false);
-                }
-                return;
-            }
-
-            if (combinedPillarBuildingTilesObject == null)
-            {
-                combinedPillarBuildingTilesObject = new GameObject("Batched Pillar BuildingTiles", typeof(MeshFilter), typeof(MeshRenderer));
-                combinedPillarBuildingTilesObject.transform.SetParent(pillarBuildingTilesObject.transform, false);
-            }
-
-            combinedPillarBuildingTilesMesh = new Mesh
-            {
-                name = "Batched Pillar BuildingTiles",
-                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
-            };
-            combinedPillarBuildingTilesMesh.CombineMeshes(combines.ToArray(), true, true, false);
-            combinedPillarBuildingTilesMesh.RecalculateBounds();
-
-            var meshFilter = combinedPillarBuildingTilesObject.GetComponent<MeshFilter>();
-            meshFilter.sharedMesh = combinedPillarBuildingTilesMesh;
-            var meshRenderer = combinedPillarBuildingTilesObject.GetComponent<MeshRenderer>();
-            meshRenderer.sharedMaterial = pillarMaterial != null ? pillarMaterial : GetBuildingPlacementMaterial();
-            meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            meshRenderer.receiveShadows = false;
-            combinedPillarBuildingTilesObject.SetActive(true);
-            SetIndividualPillarBuildingTileRenderersEnabled(false);
-        }
-
-        private void SetIndividualPillarBuildingTileRenderersEnabled(bool enabled)
-        {
-            foreach (var entry in visiblePillarBuildingTileCells)
-            {
-                var cell = entry.Value;
-                if (cell == null)
-                {
-                    continue;
-                }
-
-                var renderers = cell.GetComponentsInChildren<MeshRenderer>(true);
-                for (var index = 0; index < renderers.Length; index++)
-                {
-                    if (renderers[index] != null)
-                    {
-                        renderers[index].enabled = enabled;
-                    }
-                }
-            }
+            pillarSurfaceBuilder.WriteMesh(chunk.Mesh);
+            chunk.Renderer.enabled = chunk.Mesh.vertexCount > 0;
+            chunk.SurfaceCellCount = surfaceCellCount;
         }
 
         private void RebuildPillarBuildingTileContext()
@@ -2449,137 +2081,18 @@ namespace PillarsAbove
                 for (var band = 0; band < pillarVerticalBands; band++)
                 {
                     var key = BuildPillarSolidCellKey(quadIndex, band);
-                    if (removedPillarBuildingTileCells.Contains(key))
+                    var corners = BuildPillarSolidCellCorners(quad, band);
+                    if (removedPillarBuildingTileCells.Contains(new Vector2Int(quadIndex, band)))
                     {
-                        continue;
+                        pillarBuildingTileContext.AddCarvedCell(corners);
                     }
-
-                    pillarBuildingTileContext.AddCell(key, BuildPillarSolidCellCorners(quad, band));
+                    else
+                    {
+                        pillarBuildingTileContext.AddCell(key, corners);
+                    }
                 }
             }
             pillarBuildingTileContextDirty = false;
-        }
-
-        private Dictionary<ulong, int> BuildPillarEdgeUseCounts()
-        {
-            var counts = new Dictionary<ulong, int>();
-            for (var quadIndex = 0; quadIndex < PillarQuads.Count; quadIndex++)
-            {
-                var quad = PillarQuads[quadIndex];
-                for (var edge = 0; edge < 4; edge++)
-                {
-                    var key = EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4));
-                    counts.TryGetValue(key, out var count);
-                    counts[key] = count + 1;
-                }
-            }
-            return counts;
-        }
-
-        private bool PillarSolidCellVisibleToCamera(
-            Quad quad,
-            int band,
-            Vector3[] corners,
-            Dictionary<ulong, int> edgeUseCounts,
-            Plane[] frustumPlanes,
-            Vector3 cameraPosition)
-        {
-            if (corners == null || corners.Length != 8)
-            {
-                return false;
-            }
-
-            if (frustumPlanes != null && !GeometryUtility.TestPlanesAABB(frustumPlanes, CalculateBounds(corners)))
-            {
-                return false;
-            }
-
-            if (band == pillarVerticalBands - 1 &&
-                TryGetCellFaceQuad(corners, 2, out var a, out var b, out var c, out var d) &&
-                PillarCellVisibleToCamera(frustumPlanes, cameraPosition, a, b, c, d, transform.up, true))
-            {
-                return true;
-            }
-
-            for (var edge = 0; edge < 4; edge++)
-            {
-                if (!IsPillarQuadBoundaryEdge(quad, edge, edgeUseCounts))
-                {
-                    continue;
-                }
-
-                var faceIndex = PillarQuadEdgeToCellFaceIndex(edge);
-                if (!TryGetCellFaceQuad(corners, faceIndex, out a, out b, out c, out d))
-                {
-                    continue;
-                }
-
-                var normal = CalculateUnifiedCellFaceNormal(corners, faceIndex);
-                if (PillarCellVisibleToCamera(frustumPlanes, cameraPosition, a, b, c, d, normal, true))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private bool IsPillarQuadBoundaryEdge(Quad quad, int edge, Dictionary<ulong, int> edgeUseCounts)
-        {
-            if (quad == null || edgeUseCounts == null)
-            {
-                return false;
-            }
-
-            return edgeUseCounts.TryGetValue(EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4)), out var count) && count == 1;
-        }
-
-        private static int PillarQuadEdgeToCellFaceIndex(int edge)
-        {
-            switch (edge)
-            {
-                case 0: return 5; // A-B, -Z
-                case 1: return 0; // B-C, +X
-                case 2: return 4; // C-D, +Z
-                default: return 1; // D-A, -X
-            }
-        }
-
-        private static bool TryGetCellFaceQuad(
-            Vector3[] corners,
-            int faceIndex,
-            out Vector3 a,
-            out Vector3 b,
-            out Vector3 c,
-            out Vector3 d)
-        {
-            a = b = c = d = Vector3.zero;
-            if (corners == null || corners.Length != 8 || faceIndex < 0 || faceIndex >= UnifiedCellFaceCornerIndices.Length)
-            {
-                return false;
-            }
-
-            var indices = UnifiedCellFaceCornerIndices[faceIndex];
-            a = corners[indices[0]];
-            b = corners[indices[1]];
-            c = corners[indices[2]];
-            d = corners[indices[3]];
-            return true;
-        }
-
-        private static Bounds CalculateBounds(Vector3[] corners)
-        {
-            if (corners == null || corners.Length == 0)
-            {
-                return new Bounds(Vector3.zero, Vector3.zero);
-            }
-
-            var bounds = new Bounds(corners[0], Vector3.zero);
-            for (var index = 1; index < corners.Length; index++)
-            {
-                bounds.Encapsulate(corners[index]);
-            }
-            return bounds;
         }
 
         private static string BuildPillarSolidCellKey(int quadIndex, int band)
@@ -2614,60 +2127,6 @@ namespace PillarsAbove
                 c1,
                 d1
             };
-        }
-
-        private static bool PillarCellVisibleToCamera(
-            Plane[] frustumPlanes,
-            Vector3 cameraPosition,
-            Vector3 a,
-            Vector3 b,
-            Vector3 c,
-            Vector3 d,
-            Vector3 normal,
-            bool cullBackFace)
-        {
-            if (cullBackFace)
-            {
-                var center = (a + b + c + d) * 0.25f;
-                if (Vector3.Dot(normal, cameraPosition - center) <= -0.02f)
-                {
-                    return false;
-                }
-            }
-
-            if (frustumPlanes == null)
-            {
-                return true;
-            }
-
-            var bounds = new Bounds(a, Vector3.zero);
-            bounds.Encapsulate(b);
-            bounds.Encapsulate(c);
-            bounds.Encapsulate(d);
-            return GeometryUtility.TestPlanesAABB(frustumPlanes, bounds);
-        }
-
-        private void AppendSurfaceQuad(
-            List<Vector3> outputVertices,
-            List<int> outputTriangles,
-            Vector3 a,
-            Vector3 b,
-            Vector3 c,
-            Vector3 d,
-            Vector3 desiredNormal)
-        {
-            var vertexBase = outputVertices.Count;
-            outputVertices.Add(generatedRoot.InverseTransformPoint(a));
-            outputVertices.Add(generatedRoot.InverseTransformPoint(b));
-            outputVertices.Add(generatedRoot.InverseTransformPoint(c));
-            outputVertices.Add(generatedRoot.InverseTransformPoint(d));
-            var forward = Vector3.Dot(Vector3.Cross(b - a, d - a), desiredNormal) >= 0f;
-            outputTriangles.Add(vertexBase);
-            outputTriangles.Add(forward ? vertexBase + 1 : vertexBase + 2);
-            outputTriangles.Add(forward ? vertexBase + 2 : vertexBase + 1);
-            outputTriangles.Add(vertexBase);
-            outputTriangles.Add(forward ? vertexBase + 2 : vertexBase + 3);
-            outputTriangles.Add(forward ? vertexBase + 3 : vertexBase + 2);
         }
 
         private void WriteWorldQuad(
@@ -2809,15 +2268,51 @@ namespace PillarsAbove
             string meshName)
         {
             var mesh = new Mesh { name = meshName };
-            var maximumQuadCount = starts.Count * 3;
-            var lineVertices = new Vector3[maximumQuadCount * 4];
-            var waterSampleCoordinates = new Vector2[maximumQuadCount * 4];
-            var triangles = new int[maximumQuadCount * 12];
+            WriteWorldLineMesh(mesh, starts, ends, normals, lineWidth, surfaceOffset, new WorldLineMeshBuffers());
+            ValidateLineMeshWaterSamples(mesh);
+            return mesh;
+        }
+
+        private sealed class WorldLineMeshBuffers
+        {
+            public Vector3[] Vertices = Array.Empty<Vector3>();
+            public Vector2[] WaterSamples = Array.Empty<Vector2>();
+            public int[] Indices = Array.Empty<int>();
+            public readonly List<Vector3> JointCenters = new List<Vector3>();
+            public readonly List<Vector3> JointNormals = new List<Vector3>();
+            public readonly HashSet<Vector3Int> JointKeys = new HashSet<Vector3Int>();
+
+            public void Reset(int maxQuads)
+            {
+                if (Vertices.Length < maxQuads * 4)
+                {
+                    Vertices = new Vector3[maxQuads * 4];
+                    WaterSamples = new Vector2[maxQuads * 4];
+                    Indices = new int[maxQuads * 12];
+                }
+                JointCenters.Clear();
+                JointNormals.Clear();
+                JointKeys.Clear();
+            }
+        }
+
+        private void WriteWorldLineMesh(
+            Mesh mesh,
+            IReadOnlyList<Vector3> starts,
+            IReadOnlyList<Vector3> ends,
+            IReadOnlyList<Vector3> normals,
+            float lineWidth,
+            float surfaceOffset,
+            WorldLineMeshBuffers buffers)
+        {
+            buffers.Reset(starts.Count * 3);
+            var lineVertices = buffers.Vertices;
+            var waterSampleCoordinates = buffers.WaterSamples;
+            var triangles = buffers.Indices;
+            var jointCenters = buffers.JointCenters;
+            var jointNormals = buffers.JointNormals;
             var halfWidth = Mathf.Max(0.0005f, lineWidth * 0.5f);
             var outputQuad = 0;
-            var jointCenters = new List<Vector3>();
-            var jointNormals = new List<Vector3>();
-            var jointKeys = new HashSet<Vector3Int>();
             for (var lineIndex = 0; lineIndex < starts.Count; lineIndex++)
             {
                 var segment = ends[lineIndex] - starts[lineIndex];
@@ -2845,8 +2340,8 @@ namespace PillarsAbove
                 waterSampleCoordinates[vertexBase + 1] = new Vector2(sampleStart.x, sampleStart.z);
                 waterSampleCoordinates[vertexBase + 2] = new Vector2(sampleEnd.x, sampleEnd.z);
                 waterSampleCoordinates[vertexBase + 3] = new Vector2(sampleEnd.x, sampleEnd.z);
-                RegisterWorldLineJoint(jointCenters, jointNormals, jointKeys, sampleStart, normal);
-                RegisterWorldLineJoint(jointCenters, jointNormals, jointKeys, sampleEnd, normal);
+                RegisterWorldLineJoint(jointCenters, jointNormals, buffers.JointKeys, sampleStart, normal);
+                RegisterWorldLineJoint(jointCenters, jointNormals, buffers.JointKeys, sampleEnd, normal);
             }
             for (var jointIndex = 0; jointIndex < jointCenters.Count; jointIndex++)
             {
@@ -2861,17 +2356,11 @@ namespace PillarsAbove
                     surfaceOffset);
             }
 
-            Array.Resize(ref lineVertices, outputQuad * 4);
-            Array.Resize(ref waterSampleCoordinates, outputQuad * 4);
-            Array.Resize(ref triangles, outputQuad * 12);
-
-            mesh.vertices = lineVertices;
-            mesh.uv2 = waterSampleCoordinates;
-            mesh.triangles = triangles;
+            mesh.Clear();
+            mesh.SetVertices(lineVertices, 0, outputQuad * 4);
+            mesh.SetUVs(1, waterSampleCoordinates, 0, outputQuad * 4);
+            mesh.SetIndices(triangles, 0, outputQuad * 12, MeshTopology.Triangles, 0);
             mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            ValidateLineMeshWaterSamples(mesh);
-            return mesh;
         }
 
         private void WriteWorldJointVertices(
@@ -2950,8 +2439,6 @@ namespace PillarsAbove
 
         private void Update()
         {
-            UpdateVisiblePillarCells();
-            HideGeneratedBuildingFillRenderers();
             UpdatePillarHighlightGrid();
             HandlePlacementInput();
         }
@@ -3052,7 +2539,7 @@ namespace PillarsAbove
             if (waterGenerator != null) waterGenerator.HideHoverGrid();
 
             GridSurfaceHit gridHit;
-            if (TryGetCurrentGridHit(out gridHit))
+            if (TryGetCurrentGridHit(out gridHit, resolvePlacement: false))
             {
                 ShowActiveCellOutline(gridHit);
             }
@@ -3064,105 +2551,45 @@ namespace PillarsAbove
 
         private void HandlePlacementInput()
         {
-            if (Input.GetKeyDown(KeyCode.BackQuote))
+            if (Input.GetMouseButton(2) || Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
             {
-                placementMode = PlacementMode.Terrain;
-            }
-            if (Input.GetKeyDown(KeyCode.Alpha1))
-            {
-                placementMode = PlacementMode.Building;
+                return;
             }
 
-            if (Input.GetMouseButtonDown(0))
+            if (Input.GetMouseButtonDown(1) && TryGetCurrentGridHit(out var removalHit))
             {
-                leftMouseDownPosition = Input.mousePosition;
-                leftMouseCandidate = true;
+                RemoveCell(removalHit);
             }
-            if (Input.GetMouseButtonDown(1))
+            else if (Input.GetMouseButtonDown(0) && TryGetCurrentGridHit(out var placementHit))
             {
-                rightMouseDownPosition = Input.mousePosition;
-                rightMouseCandidate = true;
-            }
-
-            if (leftMouseCandidate && Input.GetMouseButton(0) &&
-                Vector2.Distance(leftMouseDownPosition, Input.mousePosition) > ClickDragThresholdPixels)
-            {
-                leftMouseCandidate = false;
-            }
-            if (rightMouseCandidate && Input.GetMouseButton(1) &&
-                Vector2.Distance(rightMouseDownPosition, Input.mousePosition) > ClickDragThresholdPixels)
-            {
-                rightMouseCandidate = false;
-            }
-
-            if (leftMouseCandidate && Input.GetMouseButtonUp(0))
-            {
-                leftMouseCandidate = false;
-                if (!IsMouseOverModeBar())
-                {
-                    GridSurfaceHit hit;
-                    if (TryGetCurrentGridHit(out hit))
-                    {
-                        PlaceCell(hit);
-                    }
-                }
-            }
-
-            if (rightMouseCandidate && Input.GetMouseButtonUp(1))
-            {
-                rightMouseCandidate = false;
-                if (!IsMouseOverModeBar())
-                {
-                    GridSurfaceHit hit;
-                    if (TryGetCurrentGridHit(out hit))
-                    {
-                        RemoveCell(hit);
-                    }
-                }
+                PlaceCell(placementHit);
             }
         }
 
-        private void OnGUI()
-        {
-            const float x = 18f;
-            var y = Screen.height - 88f;
-            var terrainRect = new Rect(x, y, 118f, 54f);
-            var buildingRect = new Rect(x + 126f, y, 118f, 54f);
-            DrawModeSlot(terrainRect, "~ 地形", placementMode == PlacementMode.Terrain);
-            DrawModeSlot(buildingRect, "1 建筑", placementMode == PlacementMode.Building);
-        }
-
-        private void DrawModeSlot(Rect rect, string label, bool selected)
-        {
-            var oldColor = GUI.color;
-            GUI.color = selected ? new Color(1f, 0.88f, 0.36f, 0.92f) : new Color(0.08f, 0.08f, 0.08f, 0.72f);
-            GUI.Box(rect, GUIContent.none);
-            GUI.color = selected ? Color.black : Color.white;
-            GUI.Label(new Rect(rect.x + 12f, rect.y + 9f, rect.width - 24f, 22f), label);
-            GUI.Label(new Rect(rect.x + 12f, rect.y + 29f, rect.width - 24f, 18f), selected ? "当前" : "切换");
-            GUI.color = oldColor;
-        }
-
-        private static bool IsMouseOverModeBar()
-        {
-            var mouse = Input.mousePosition;
-            return mouse.x >= 12f && mouse.x <= 270f && mouse.y <= 96f;
-        }
-
-        private bool TryGetCurrentGridHit(out GridSurfaceHit gridHit)
+        private bool TryGetCurrentGridHit(out GridSurfaceHit gridHit, bool resolvePlacement = true)
         {
             gridHit = default(GridSurfaceHit);
             var camera = Camera.main;
-            if (camera == null || IsMouseOverModeBar())
+            if (camera == null)
             {
                 return false;
             }
 
             var ray = camera.ScreenPointToRay(Input.mousePosition);
-            return TryGetGridHitFromRay(ray, out gridHit);
+            return resolvePlacement ? TryGetGridHitFromRay(ray, out gridHit) : TryPickGridSurface(ray, out gridHit);
         }
 
         private bool TryGetGridHitFromRay(Ray ray, out GridSurfaceHit gridHit)
+        {
+            if (!TryPickGridSurface(ray, out gridHit)) return false;
+            gridHit.Key = gridHit.PlacedCell != null
+                ? gridHit.PlacedCell.PlacementKey
+                : gridHit.Collider.GetEntityId() + ":" + gridHit.MeshQuadIndex;
+            ResolveUnifiedPlacementCell(ref gridHit);
+            return true;
+        }
+
+        private bool TryPickGridSurface(Ray ray, out GridSurfaceHit gridHit)
         {
             gridHit = default(GridSurfaceHit);
             TryRaycastPlacedCells(ray, out var placedGridHit, out var placedDistance);
@@ -3292,12 +2719,8 @@ namespace PillarsAbove
                 Corners = corners,
                 Normal = normal,
                 PlacementSurfaceNormal = selectedPlacedSurface != null ? selectedPlacedSurface.PrimarySurfaceNormal : normal,
-                Point = hit.point,
-                Key = selectedPlacedSurface != null
-                    ? selectedPlacedSurface.PlacementKey
-                    : hit.collider.GetEntityId() + ":" + meshQuadIndex
+                Point = hit.point
             };
-            ResolveUnifiedPlacementCell(ref gridHit);
             return true;
         }
 
@@ -3321,7 +2744,7 @@ namespace PillarsAbove
 
                 for (var face = 0; face < PlacedCellFaceVertexIndices.GetLength(0); face++)
                 {
-                    var cornerIndices = UnifiedCellFaceCornerIndices[face];
+                    var cornerIndices = PlacementFaceCorners[face];
                     var a = cellCorners[cornerIndices[0]];
                     var b = cellCorners[cornerIndices[1]];
                     var c = cellCorners[cornerIndices[2]];
@@ -3362,7 +2785,6 @@ namespace PillarsAbove
                         Point = point,
                         Key = surface.PlacementKey
                     };
-                    ResolveUnifiedPlacementCell(ref gridHit);
                     found = true;
                 }
             }
@@ -3435,75 +2857,62 @@ namespace PillarsAbove
 
         private void ShowActiveCellOutline(GridSurfaceHit hit)
         {
-            EnsureGeneratedRoot();
-            if (ActiveCellOutlineMatches(hit))
+            if (hit.Corners == null || hit.Corners.Length < 4)
             {
-                if (activeCellOutlineMesh == null && activeCellOutlineObject == null)
-                {
-                    return;
-                }
-                if (activeCellOutlineObject != null && activeCellOutlineObject.activeSelf && activeCellOutlineMesh != null)
-                {
-                    return;
-                }
-            }
-
-            if (activeCellOutlineObject == null)
-            {
-                ClearOrphanedActiveCellOutlines();
-            }
-            if (activeCellOutlineObject == null)
-            {
-                activeCellOutlineObject = new GameObject("Active Grid Cell Projected Outline", typeof(MeshFilter), typeof(MeshRenderer));
-                activeCellOutlineObject.transform.SetParent(generatedRoot, false);
-            }
-
-            if (activeCellOutlineMaterial == null)
-            {
-                activeCellOutlineMaterial = CreateOverlayLineMaterial("Active Grid Cell Outline", activeCellColor);
-            }
-
-            var meshFilter = activeCellOutlineObject.GetComponent<MeshFilter>();
-            meshFilter.sharedMesh = null;
-            activeCellOutlineObject.SetActive(false);
-            DestroyRuntimeObject(activeCellOutlineMesh);
-            activeCellOutlineMesh = null;
-            CountActiveCellOutlineBuildForEditor();
-            activeCellOutlineMesh = BuildProjectedActiveCellOutlineMesh(hit);
-            if (activeCellOutlineMesh == null || activeCellOutlineMesh.vertexCount == 0)
-            {
-                DestroyActiveCellOutlineVisual();
-                StoreActiveCellOutlineCache(hit);
+                HideActiveCellOutline();
                 return;
             }
 
-            StoreActiveCellOutlineCache(hit);
-            meshFilter.sharedMesh = activeCellOutlineMesh;
-            activeCellOutlineObject.GetComponent<MeshRenderer>().sharedMaterial = activeCellOutlineMaterial;
-            activeCellOutlineObject.SetActive(true);
+            if (activeCellOutlineObject != null && outlinedQuadIndex == hit.MeshQuadIndex &&
+                outlinedCollider == hit.Collider && outlinedPlacedCell == hit.PlacedCell)
+            {
+                activeCellOutlineObject.SetActive(activeCellOutlineMesh.vertexCount > 0);
+                return;
+            }
+
+            EnsureGeneratedRoot();
+            if (activeCellOutlineObject == null)
+            {
+                ClearOrphanedActiveCellOutlines();
+                activeCellOutlineObject = new GameObject("Active Grid Cell Projected Outline", typeof(MeshFilter), typeof(MeshRenderer));
+                activeCellOutlineObject.transform.SetParent(generatedRoot, false);
+                activeCellOutlineMesh = new Mesh { name = "Placement Preview Active Cell Outline" };
+                activeCellOutlineMesh.MarkDynamic();
+                activeCellOutlineObject.GetComponent<MeshFilter>().sharedMesh = activeCellOutlineMesh;
+                if (activeCellOutlineMaterial == null)
+                {
+                    activeCellOutlineMaterial = CreateOverlayLineMaterial("Active Grid Cell Outline", activeCellColor);
+                }
+                activeCellOutlineObject.GetComponent<MeshRenderer>().sharedMaterial = activeCellOutlineMaterial;
+            }
+
+            var normal = hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : Vector3.up;
+            for (var index = 0; index < 4; index++)
+            {
+                outlineStarts[index] = hit.Corners[index];
+                outlineEnds[index] = hit.Corners[(index + 1) % 4];
+                outlineNormals[index] = normal;
+            }
+
+            CountActiveCellOutlineBuildForEditor();
+            WriteWorldLineMesh(activeCellOutlineMesh, outlineStarts, outlineEnds, outlineNormals,
+                activeCellLineWidth, activeCellSurfaceOffset, outlineBuffers);
+            outlinedCollider = hit.Collider;
+            outlinedPlacedCell = hit.PlacedCell;
+            outlinedQuadIndex = hit.MeshQuadIndex;
+            activeCellOutlineObject.SetActive(activeCellOutlineMesh.vertexCount > 0);
         }
 
         private void HideActiveCellOutline()
         {
-            DestroyActiveCellOutlineObject();
-        }
-
-        private void DestroyActiveCellOutlineObject()
-        {
-            DestroyActiveCellOutlineVisual();
-            ClearActiveCellOutlineCache();
-            ClearOrphanedActiveCellOutlines();
+            if (activeCellOutlineObject != null) activeCellOutlineObject.SetActive(false);
         }
 
         private void DestroyActiveCellOutlineVisual()
         {
             if (activeCellOutlineObject != null)
             {
-                var meshFilter = activeCellOutlineObject.GetComponent<MeshFilter>();
-                if (meshFilter != null)
-                {
-                    meshFilter.sharedMesh = null;
-                }
+                activeCellOutlineObject.GetComponent<MeshFilter>().sharedMesh = null;
                 DestroyRuntimeObject(activeCellOutlineObject);
                 activeCellOutlineObject = null;
             }
@@ -3520,46 +2929,11 @@ namespace PillarsAbove
 #endif
         }
 
-        private bool ActiveCellOutlineMatches(GridSurfaceHit hit)
-        {
-            return activeCellOutlineCacheKey != null &&
-                   activeCellOutlinePlacedCell == hit.PlacedCell &&
-                   string.Equals(activeCellOutlineSourceKey, hit.Key, StringComparison.Ordinal) &&
-                   activeCellOutlineMeshQuadIndex == hit.MeshQuadIndex &&
-                   activeCellOutlineHasPlacementCell == hit.HasPlacementCell &&
-                   activeCellOutlinePlacementQuadId == hit.PlacementQuadId &&
-                   activeCellOutlinePlacementTileX == hit.PlacementTileX &&
-                   activeCellOutlinePlacementTileZ == hit.PlacementTileZ &&
-                   activeCellOutlinePlacementBand == hit.PlacementBand &&
-                   activeCellOutlineIsPillar == hit.IsPillar;
-        }
-
-        private void StoreActiveCellOutlineCache(GridSurfaceHit hit)
-        {
-            activeCellOutlineCacheKey = "cached";
-            activeCellOutlineSourceKey = hit.Key;
-            activeCellOutlinePlacedCell = hit.PlacedCell;
-            activeCellOutlineMeshQuadIndex = hit.MeshQuadIndex;
-            activeCellOutlineHasPlacementCell = hit.HasPlacementCell;
-            activeCellOutlinePlacementQuadId = hit.PlacementQuadId;
-            activeCellOutlinePlacementTileX = hit.PlacementTileX;
-            activeCellOutlinePlacementTileZ = hit.PlacementTileZ;
-            activeCellOutlinePlacementBand = hit.PlacementBand;
-            activeCellOutlineIsPillar = hit.IsPillar;
-        }
-
         private void ClearActiveCellOutlineCache()
         {
-            activeCellOutlineCacheKey = null;
-            activeCellOutlineSourceKey = null;
-            activeCellOutlinePlacedCell = null;
-            activeCellOutlineMeshQuadIndex = -1;
-            activeCellOutlineHasPlacementCell = false;
-            activeCellOutlinePlacementQuadId = 0;
-            activeCellOutlinePlacementTileX = 0;
-            activeCellOutlinePlacementTileZ = 0;
-            activeCellOutlinePlacementBand = 0;
-            activeCellOutlineIsPillar = false;
+            outlinedCollider = null;
+            outlinedPlacedCell = null;
+            outlinedQuadIndex = -1;
         }
 
         private void ClearOrphanedActiveCellOutlines()
@@ -3590,47 +2964,6 @@ namespace PillarsAbove
                 }
                 DestroyRuntimeObject(child.gameObject);
             }
-        }
-
-        private Mesh BuildProjectedActiveCellOutlineMesh(GridSurfaceHit hit)
-        {
-            var projectedStarts = new List<Vector3>();
-            var projectedEnds = new List<Vector3>();
-            var projectedNormals = new List<Vector3>();
-            if (TryBuildPlacementPreviewSegments(hit, projectedStarts, projectedEnds, projectedNormals))
-            {
-                return BuildWorldLineMesh(
-                    projectedStarts,
-                    projectedEnds,
-                    projectedNormals,
-                    activeCellLineWidth,
-                    activeCellSurfaceOffset,
-                    "Placement Preview Active Cell Outline");
-            }
-
-            return null;
-        }
-
-        private static bool TryBuildPlacementPreviewSegments(
-            GridSurfaceHit hit,
-            List<Vector3> starts,
-            List<Vector3> ends,
-            List<Vector3> normals)
-        {
-            if (hit.Corners == null || hit.Corners.Length < 4)
-            {
-                return false;
-            }
-
-            var normal = hit.Normal.sqrMagnitude > 0.000001f ? hit.Normal.normalized : Vector3.up;
-            for (var index = 0; index < 4; index++)
-            {
-                starts.Add(hit.Corners[index]);
-                ends.Add(hit.Corners[(index + 1) % 4]);
-                normals.Add(normal);
-            }
-
-            return true;
         }
 
         private bool TryBuildProjectedActiveCellSegments(
@@ -5722,7 +5055,7 @@ namespace PillarsAbove
                 return;
             }
 
-            if (targetBand < 0 || targetBand >= pillarVerticalBands)
+            if (targetBand < GetWaterAdjacentBandIndex())
             {
                 return;
             }
@@ -5756,27 +5089,27 @@ namespace PillarsAbove
 
         private void ResolvePillarPlacementCell(ref GridSurfaceHit hit)
         {
-            var sideQuadCount = seamEdges.Count * pillarVerticalBands;
-            if (hit.MeshQuadIndex < 0 || hit.MeshQuadIndex >= sideQuadCount)
+            if (hit.MeshQuadIndex < 0 || hit.MeshQuadIndex >= pillarColliderFaces.Count)
             {
                 return;
             }
 
-            var edgeIndex = hit.MeshQuadIndex / pillarVerticalBands;
-            var band = hit.MeshQuadIndex % pillarVerticalBands;
-            if (BandOverlapsWaterSurface(band))
+            var face = pillarColliderFaces[hit.MeshQuadIndex];
+            var target = PillarQuads[face.QuadIndex];
+            var band = face.Band;
+            var tileX = 0;
+            var tileZ = 0;
+            if (face.FaceIndex < 2)
             {
-                band = GetWaterAdjacentBandIndex();
+                band += face.FaceIndex == 0 ? -1 : 1;
             }
-
-            Quad adjacentWaterQuad;
-            if (!TryFindWaterQuadForSeamEdge(seamEdges[edgeIndex], out adjacentWaterQuad))
+            else if (!TryFindAdjacentQuadAcrossEdge(target, face.FaceIndex - 2, out target, ref tileX, ref tileZ))
             {
                 return;
             }
 
-            SetPlacementIdentity(ref hit, adjacentWaterQuad.Id, 0, 0, band);
-            hit.HasPlacementCell = TryBuildUnifiedCellCorners(adjacentWaterQuad, 0, 0, band, BandOverlapsWaterSurface(band), out hit.PlacementCellCorners);
+            SetPlacementIdentity(ref hit, target.Id, tileX, tileZ, band);
+            hit.HasPlacementCell = TryBuildUnifiedCellCorners(target, tileX, tileZ, band, BandOverlapsWaterSurface(band), out hit.PlacementCellCorners);
             hit.PlacementSurfaceNormal = hit.Normal;
         }
 
@@ -5850,7 +5183,7 @@ namespace PillarsAbove
 
             var normalized = normal.normalized;
             var bestDot = 0.15f;
-            for (var index = 0; index < UnifiedCellFaceCornerIndices.Length; index++)
+            for (var index = 0; index < PlacementFaceCorners.Length; index++)
             {
                 var candidateNormal = CalculateUnifiedCellFaceNormal(cellCorners, index);
                 var dot = Vector3.Dot(candidateNormal, normalized);
@@ -5874,7 +5207,7 @@ namespace PillarsAbove
 
             var normalized = normal.normalized;
             var bestDot = -2f;
-            for (var index = 0; index < UnifiedCellFaceCornerIndices.Length; index++)
+            for (var index = 0; index < PlacementFaceCorners.Length; index++)
             {
                 if (index == excludedFaceIndex)
                 {
@@ -5914,7 +5247,7 @@ namespace PillarsAbove
                     continue;
                 }
 
-                for (var placedFaceIndex = 0; placedFaceIndex < UnifiedCellFaceCornerIndices.Length; placedFaceIndex++)
+                for (var placedFaceIndex = 0; placedFaceIndex < PlacementFaceCorners.Length; placedFaceIndex++)
                 {
                     if (UnifiedFaceKey(placedCorners, placedFaceIndex) == key)
                     {
@@ -5931,13 +5264,13 @@ namespace PillarsAbove
             targetFaceIndex = -1;
             if (sourceCorners == null || sourceCorners.Length != 8 ||
                 targetCorners == null || targetCorners.Length != 8 ||
-                sourceFaceIndex < 0 || sourceFaceIndex >= UnifiedCellFaceCornerIndices.Length)
+                sourceFaceIndex < 0 || sourceFaceIndex >= PlacementFaceCorners.Length)
             {
                 return false;
             }
 
             var sourceKey = UnifiedFaceKey(sourceCorners, sourceFaceIndex);
-            for (var faceIndex = 0; faceIndex < UnifiedCellFaceCornerIndices.Length; faceIndex++)
+            for (var faceIndex = 0; faceIndex < PlacementFaceCorners.Length; faceIndex++)
             {
                 if (UnifiedFaceKey(targetCorners, faceIndex) == sourceKey)
                 {
@@ -5951,7 +5284,7 @@ namespace PillarsAbove
 
         private static string UnifiedFaceKey(Vector3[] corners, int faceIndex)
         {
-            var indices = UnifiedCellFaceCornerIndices[faceIndex];
+            var indices = PlacementFaceCorners[faceIndex];
             var parts = new string[4];
             for (var index = 0; index < 4; index++)
             {
@@ -5990,26 +5323,6 @@ namespace PillarsAbove
             return false;
         }
 
-        private bool TryFindWaterQuadForSeamEdge(Vector2Int seamEdge, out Quad waterQuad)
-        {
-            var seamKey = EdgeKey(seamEdge.x, seamEdge.y);
-            for (var quadIndex = 0; quadIndex < waterQuads.Count; quadIndex++)
-            {
-                var quad = waterQuads[quadIndex];
-                for (var edgeIndex = 0; edgeIndex < 4; edgeIndex++)
-                {
-                    if (EdgeKey(quad.GetVertex(edgeIndex), quad.GetVertex((edgeIndex + 1) % 4)) == seamKey)
-                    {
-                        waterQuad = quad;
-                        return true;
-                    }
-                }
-            }
-
-            waterQuad = null;
-            return false;
-        }
-
         private bool TryFindQuadById(int quadId, out Quad quad)
         {
             for (var index = 0; index < Quads.Count; index++)
@@ -6025,31 +5338,101 @@ namespace PillarsAbove
             return false;
         }
 
+        private void IndexPlacementFootprints()
+        {
+            var sectors = new List<BuildingTileV2Placement.FootprintSector>[Vertices.Count];
+            var corners = new Vector3[4];
+            foreach (var quad in Quads)
+            {
+                var center = Vector3.zero;
+                for (var corner = 0; corner < 4; corner++)
+                {
+                    corners[corner] = MapWaterTileVertex(quad.GetVertex(corner), quad.Centroid.x, 0, 0);
+                    center += corners[corner] * 0.25f;
+                }
+                for (var corner = 0; corner < 4; corner++)
+                {
+                    var vertex = quad.GetVertex(corner);
+                    var point = corners[corner];
+                    (sectors[vertex] ??= new List<BuildingTileV2Placement.FootprintSector>()).Add(
+                        new BuildingTileV2Placement.FootprintSector(
+                            (corners[(corner + 1) % 4] - point) * 0.5f,
+                            (corners[(corner + 3) % 4] - point) * 0.5f, center - point));
+                }
+            }
+            var byVertex = new BuildingTileV2Placement.FootprintSector[sectors.Length][];
+            for (var vertex = 0; vertex < sectors.Length; vertex++)
+            {
+                var local = sectors[vertex];
+                if (local == null) continue;
+                var partner = gridBoundaryPartners[vertex];
+                if (partner >= 0 && partner != vertex && sectors[partner] != null)
+                {
+                    var wrapped = new List<BuildingTileV2Placement.FootprintSector>(local);
+                    wrapped.AddRange(sectors[partner]);
+                    byVertex[vertex] = wrapped.ToArray();
+                }
+                else
+                {
+                    byVertex[vertex] = local.ToArray();
+                }
+            }
+            placementFootprints.Clear();
+            foreach (var quad in Quads)
+            {
+                placementFootprints.Add(quad.Id, new[]
+                {
+                    byVertex[quad.A], byVertex[quad.B], byVertex[quad.C], byVertex[quad.D]
+                });
+            }
+        }
+
+        private void IndexGridEdges()
+        {
+            gridBoundaryPartners = BuildVerticalBoundaryPartnerMap();
+            gridEdgeOwners.Clear();
+            foreach (var quad in Quads)
+            {
+                for (var edge = 0; edge < 4; edge++)
+                {
+                    var key = EdgeKey(quad.GetVertex(edge), quad.GetVertex((edge + 1) % 4));
+                    if (!gridEdgeOwners.TryGetValue(key, out var owners))
+                    {
+                        owners = new List<Quad>(2);
+                        gridEdgeOwners.Add(key, owners);
+                    }
+                    owners.Add(quad);
+                }
+            }
+        }
+
         private bool TryFindAdjacentQuadAcrossEdge(Quad sourceQuad, int edgeIndex, out Quad adjacentQuad, ref int tileX, ref int tileZ)
         {
             var a = sourceQuad.GetVertex(edgeIndex);
             var b = sourceQuad.GetVertex((edgeIndex + 1) % 4);
-            var edgeKey = EdgeKey(a, b);
-            for (var quadIndex = 0; quadIndex < Quads.Count; quadIndex++)
+            var targetVertex = a;
+            var depthOffset = 0;
+            var owners = gridEdgeOwners[EdgeKey(a, b)];
+            if (owners.Count == 1)
             {
-                var candidate = Quads[quadIndex];
-                if (candidate.Id == sourceQuad.Id)
+                targetVertex = gridBoundaryPartners[a];
+                var partnerB = gridBoundaryPartners[b];
+                if (targetVertex < 0 || partnerB < 0 ||
+                    !gridEdgeOwners.TryGetValue(EdgeKey(targetVertex, partnerB), out owners))
                 {
-                    continue;
+                    adjacentQuad = null;
+                    return false;
                 }
-
-                for (var candidateEdge = 0; candidateEdge < 4; candidateEdge++)
-                {
-                    if (EdgeKey(candidate.GetVertex(candidateEdge), candidate.GetVertex((candidateEdge + 1) % 4)) == edgeKey)
-                    {
-                        adjacentQuad = candidate;
-                        return true;
-                    }
-                }
+                depthOffset = Vertices[a].y < Vertices[targetVertex].y ? -1 : 1;
             }
 
-            adjacentQuad = null;
-            return false;
+            adjacentQuad = owners[0] == sourceQuad && owners.Count == 2 ? owners[1] : owners[0];
+            var sourcePoint = MapWaterTileVertex(a, sourceQuad.Centroid.x, 0, 0);
+            var targetPoint = MapWaterTileVertex(targetVertex, adjacentQuad.Centroid.x, 0, 0);
+            var tileWidth = GetWaterTileOffset(1, 0).magnitude;
+            tileX += Mathf.RoundToInt(Vector3.Dot(sourcePoint - targetPoint, transform.right) / tileWidth);
+            tileZ += depthOffset;
+            return true;
         }
 
         private static bool TryParseUnifiedCellKey(string key, out int quadId, out int tileX, out int tileZ, out int band)
@@ -6139,12 +5522,12 @@ namespace PillarsAbove
 
         private float GetBandLowerHeight(int band)
         {
-            return Mathf.Lerp(PillarBottomHeight, PillarTopHeight, Mathf.Clamp01((float)band / pillarVerticalBands));
+            return Mathf.LerpUnclamped(PillarBottomHeight, PillarTopHeight, (float)band / pillarVerticalBands);
         }
 
         private float GetBandUpperHeight(int band)
         {
-            return Mathf.Lerp(PillarBottomHeight, PillarTopHeight, Mathf.Clamp01((float)(band + 1) / pillarVerticalBands));
+            return GetBandLowerHeight(band + 1);
         }
 
         private static string BuildUnifiedCellKey(int quadId, int tileX, int tileZ, int band)
@@ -6252,13 +5635,22 @@ namespace PillarsAbove
 
         private void PlaceCell(GridSurfaceHit hit)
         {
+            if (!hit.HasPlacementCell && (hit.Collider != null || hit.PlacedCell != null))
+            {
+                return;
+            }
+
+            var placementKey = hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
+            if (placedCells.ContainsKey(placementKey) ||
+                (hit.HasPlacementIdentity && hit.PlacementTileX == 0 && hit.PlacementTileZ == 0 &&
+                 IsSolidPillarCell(PillarQuads.FindIndex(quad => quad.Id == hit.PlacementQuadId), hit.PlacementBand)))
+            {
+                return;
+            }
+
             EnsurePlacementRoot();
             ClearActiveCellOutlineCache();
-            var isBuilding = placementMode == PlacementMode.Building;
-            var material = isBuilding ? GetBuildingPlacementMaterial() : GetTerrainPlacementMaterial();
-            var placementKey = hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
-            RemoveCellByKey(placementKey);
-
+            var material = GetBuildingPlacementMaterial();
             var placedCellCorners = hit.HasPlacementCell
                 ? hit.PlacementCellCorners
                 : BuildExtrudedPlacementCellCorners(
@@ -6266,38 +5658,7 @@ namespace PillarsAbove
                     hit.Normal,
                     placementSurfaceOffset,
                     CalculateAdjacentCellDepth(hit.Corners) * placementDepthScale);
-
-            GameObject placed;
-            if (isBuilding)
-            {
-                placed = new GameObject("Placed Building Cell", typeof(GeneratedPlacedCellSurface));
-            }
-            else
-            {
-                var mesh = hit.HasPlacementCell
-                    ? BuildPlacedCellMesh(hit.PlacementCellCorners, "Placed Terrain Grid Cell")
-                    : BuildPlacedCellMesh(
-                        hit.Corners,
-                        hit.Normal,
-                        placementSurfaceOffset,
-                        CalculateAdjacentCellDepth(hit.Corners) * placementDepthScale,
-                        "Placed Terrain Cell Fill");
-
-                placed = new GameObject(
-                    "Placed Terrain Cell Fill",
-                    typeof(MeshFilter),
-                    typeof(MeshRenderer),
-                    typeof(MeshCollider),
-                    typeof(GeneratedPlacedCellSurface));
-                placed.GetComponent<MeshFilter>().sharedMesh = mesh;
-                var terrainRenderer = placed.GetComponent<MeshRenderer>();
-                terrainRenderer.sharedMaterial = material;
-                terrainRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
-                terrainRenderer.receiveShadows = true;
-                var terrainCollider = placed.GetComponent<MeshCollider>();
-                terrainCollider.sharedMesh = mesh;
-                terrainCollider.enabled = false;
-            }
+            var placed = new GameObject("Placed Building Cell", typeof(GeneratedPlacedCellSurface));
             placed.transform.SetParent(placementRoot, false);
             var primarySurfaceNormal = ResolvePlacementSurfaceNormal(hit);
             var placedSurface = placed.GetComponent<GeneratedPlacedCellSurface>();
@@ -6313,7 +5674,11 @@ namespace PillarsAbove
             placedCells[placementKey] = placed;
             placedCellSurfaces[placementKey] = placedSurface;
 
-            SpawnV2TileVisual(placed, placedCellCorners, material, placementKey, primarySurfaceNormal);
+            RebuildPillarBuildingTileContext();
+            BuildingTileV2Placement.FootprintSector[][] footprint = null;
+            if (hit.HasPlacementIdentity) placementFootprints.TryGetValue(hit.PlacementQuadId, out footprint);
+            SpawnV2TileVisual(placed, placedCellCorners, material, placementKey, primarySurfaceNormal, footprint);
+            ScheduleBuildingVisualBatchRebuild();
         }
 
         private static Vector3 ResolvePlacementSurfaceNormal(GridSurfaceHit hit)
@@ -6328,7 +5693,7 @@ namespace PillarsAbove
 
             var bestNormal = normal;
             var bestDot = 0.15f;
-            for (var faceIndex = 0; faceIndex < UnifiedCellFaceCornerIndices.Length; faceIndex++)
+            for (var faceIndex = 0; faceIndex < PlacementFaceCorners.Length; faceIndex++)
             {
                 var faceNormal = CalculateUnifiedCellFaceNormal(hit.PlacementCellCorners, faceIndex);
                 var dot = Vector3.Dot(faceNormal, normal);
@@ -6344,7 +5709,7 @@ namespace PillarsAbove
 
         private static Vector3 CalculateUnifiedCellFaceNormal(Vector3[] cellCorners, int faceIndex)
         {
-            var indices = UnifiedCellFaceCornerIndices[faceIndex];
+            var indices = PlacementFaceCorners[faceIndex];
             var a = cellCorners[indices[0]];
             var b = cellCorners[indices[1]];
             var d = cellCorners[indices[3]];
@@ -6365,7 +5730,8 @@ namespace PillarsAbove
             return Vector3.Dot(normal, faceCenter - cellCenter) >= 0f ? normal : -normal;
         }
 
-        private bool SpawnV2TileVisual(GameObject placed, Vector3[] cellCorners, Material material, string cellKey, Vector3 primarySurfaceNormal)
+        private bool SpawnV2TileVisual(GameObject placed, Vector3[] cellCorners, Material material, string cellKey,
+            Vector3 primarySurfaceNormal, BuildingTileV2Placement.FootprintSector[][] footprint)
         {
 #if UNITY_EDITOR
             var useSurfacePlanes = editorTestUseSurfacePlanesForNextBuildingVisual;
@@ -6380,19 +5746,22 @@ namespace PillarsAbove
                 "Building Tile Detail",
                 cellKey,
                 primarySurfaceNormal,
-                useSurfacePlanes);
+                useSurfacePlanes,
+                pillarBuildingTileContext,
+                footprint);
             return tile != null;
         }
 
         private void RemoveCell(GridSurfaceHit hit)
         {
-            if (hit.PlacedCell == null && hit.IsPillar && TryRemoveInitialPillarCell(hit))
+            if (hit.PlacedCell != null)
             {
-                return;
+                RemoveCellByKey(hit.PlacedCell.PlacementKey);
             }
-
-            var key = hit.PlacedCell != null ? hit.PlacedCell.PlacementKey : hit.HasPlacementCell ? GetPlacementCellKey(ref hit) : hit.Key;
-            RemoveCellByKey(key);
+            else if (hit.IsPillar)
+            {
+                TryRemoveInitialPillarCell(hit);
+            }
         }
 
         private bool TryRemoveInitialPillarCell(GridSurfaceHit hit)
@@ -6402,22 +5771,25 @@ namespace PillarsAbove
                 return false;
             }
 
-            if (!removedPillarBuildingTileCells.Add(key))
+            var face = pillarColliderFaces[hit.MeshQuadIndex];
+            if (!removedPillarBuildingTileCells.Add(new Vector2Int(face.QuadIndex, face.Band)))
             {
                 return false;
             }
 
-            pillarBuildingTileContextDirty = true;
-            if (visiblePillarBuildingTileCells.TryGetValue(key, out var cell) && cell != null)
+            if (!pillarBuildingTileContextDirty)
             {
-                DestroyRuntimeObject(cell);
+                pillarBuildingTileContextDirty = !pillarBuildingTileContext.CarveCell(key);
             }
-            visiblePillarBuildingTileCells.Remove(key);
-            visiblePillarBuildingTileCellSignatures.Remove(key);
-            pillarBuildingTileCellCount = visiblePillarBuildingTileCells.Count;
+            RebuildPillarBuildingTileContext();
+            if (BuildingTileV2Placement.RefreshCellsTouching(
+                BuildPillarSolidCellCorners(PillarQuads[face.QuadIndex], face.Band)))
+            {
+                ScheduleBuildingVisualBatchRebuild();
+            }
+            UpdatePillarColliderFacesAfterCarve(face.QuadIndex, face.Band);
             RebuildPillarColliderMesh();
-            hasPillarVisibilityCameraState = false;
-            UpdateVisiblePillarCells();
+            RefreshPillarSurfaceChunks(face.QuadIndex, face.Band);
             ClearActiveCellOutlineCache();
             return true;
         }
@@ -6437,37 +5809,24 @@ namespace PillarsAbove
                 collider.sharedMesh = pillarMesh;
             }
 
-            if (oldMesh != null && oldMesh != pillarVisibleMesh)
+            if (oldMesh != null)
             {
+                meshVertexCache.Remove(oldMesh);
                 DestroyRuntimeObject(oldMesh);
             }
         }
 
         private bool TryGetPillarBuildingTileKey(int meshQuadIndex, out string key)
         {
-            key = string.Empty;
-            var sideQuadCount = seamEdges.Count * pillarVerticalBands;
-            if (meshQuadIndex >= 0 && meshQuadIndex < sideQuadCount)
+            key = null;
+            if (meshQuadIndex < 0 || meshQuadIndex >= pillarColliderFaces.Count)
             {
-                var edgeIndex = meshQuadIndex / pillarVerticalBands;
-                var band = meshQuadIndex % pillarVerticalBands;
-                if (edgeIndex < 0 || edgeIndex >= seamEdgePillarQuadIndices.Count)
-                {
-                    return false;
-                }
-
-                key = BuildPillarSolidCellKey(seamEdgePillarQuadIndices[edgeIndex], band);
-                return true;
+                return false;
             }
 
-            var topIndex = meshQuadIndex - sideQuadCount;
-            if (topIndex >= 0 && topIndex < PillarQuads.Count)
-            {
-                key = BuildPillarSolidCellKey(topIndex, pillarVerticalBands - 1);
-                return true;
-            }
-
-            return false;
+            var face = pillarColliderFaces[meshQuadIndex];
+            key = BuildPillarSolidCellKey(face.QuadIndex, face.Band);
+            return true;
         }
 
         private void RemoveCellByKey(string key)
@@ -6527,7 +5886,7 @@ namespace PillarsAbove
             }
             if (Application.isPlaying)
             {
-                buildingVisualBatchCoroutine = StartCoroutine(RebuildBuildingVisualBatchAfterAnimation());
+                buildingVisualBatchCoroutine = StartCoroutine(RebuildBuildingVisualBatchNextFrame());
             }
             else
             {
@@ -6537,17 +5896,22 @@ namespace PillarsAbove
 
         private void InvalidateBuildingVisualBatchForAnimation()
         {
-            HideGeneratedBuildingFillRenderers();
-            SetIndividualBuildingVisualRenderersEnabled(true);
-            if (combinedBuildingVisualObject != null)
+            if (combinedBuildingVisualObject == null || !combinedBuildingVisualObject.activeSelf)
             {
-                combinedBuildingVisualObject.SetActive(false);
+                return;
             }
+            HideGeneratedBuildingFillRenderers();
+            foreach (var renderer in batchedBuildingRenderers)
+            {
+                if (renderer != null) renderer.enabled = true;
+            }
+            batchedBuildingRenderers.Clear();
+            combinedBuildingVisualObject.SetActive(false);
         }
 
-        private IEnumerator RebuildBuildingVisualBatchAfterAnimation()
+        private IEnumerator RebuildBuildingVisualBatchNextFrame()
         {
-            yield return new WaitForSeconds(BuildingTiles.BuildingTileV2Placement.RemoveAnimationDuration);
+            yield return null;
             buildingVisualBatchCoroutine = null;
             RebuildBuildingVisualBatch();
         }
@@ -6555,6 +5919,7 @@ namespace PillarsAbove
         private void RebuildBuildingVisualBatch()
         {
             HideGeneratedBuildingFillRenderers();
+            batchedBuildingRenderers.Clear();
             if (placementRoot == null || placedCells.Count == 0)
             {
                 DestroyRuntimeObject(combinedBuildingVisualMesh);
@@ -6566,7 +5931,7 @@ namespace PillarsAbove
                 return;
             }
 
-            var combines = new List<CombineInstance>();
+            var worldToPlacement = placementRoot.worldToLocalMatrix;
             foreach (var entry in placedCells)
             {
                 var placed = entry.Value;
@@ -6581,38 +5946,30 @@ namespace PillarsAbove
                     continue;
                 }
 
-                var filters = detail.GetComponentsInChildren<MeshFilter>(true);
-                for (var index = 0; index < filters.Length; index++)
+                detail.GetComponentsInChildren(true, buildingVisualFilters);
+                foreach (var filter in buildingVisualFilters)
                 {
-                    var filter = filters[index];
                     var mesh = filter != null ? filter.sharedMesh : null;
-                    if (mesh == null || mesh.vertexCount == 0)
+                    if (mesh == null || mesh.vertexCount == 0 ||
+                        filter.GetComponentInParent<MissingBuildingTileDiagnostic>() != null ||
+                        !filter.TryGetComponent<MeshRenderer>(out var renderer))
                     {
                         continue;
                     }
 
-                    if (filter.GetComponentInParent<MissingBuildingTileDiagnostic>() != null)
-                    {
-                        continue;
-                    }
-
-                    var renderer = filter.GetComponent<MeshRenderer>();
-                    if (renderer == null)
-                    {
-                        continue;
-                    }
-
-                    combines.Add(new CombineInstance
+                    buildingVisualCombines.Add(new CombineInstance
                     {
                         mesh = mesh,
-                        transform = placementRoot.worldToLocalMatrix * filter.transform.localToWorldMatrix
+                        transform = worldToPlacement * filter.transform.localToWorldMatrix
                     });
+                    batchedBuildingRenderers.Add(renderer);
                 }
             }
 
+            buildingVisualFilters.Clear();
             DestroyRuntimeObject(combinedBuildingVisualMesh);
             combinedBuildingVisualMesh = null;
-            if (combines.Count == 0)
+            if (buildingVisualCombines.Count == 0)
             {
                 if (combinedBuildingVisualObject != null)
                 {
@@ -6632,48 +5989,20 @@ namespace PillarsAbove
                 name = "Batched Authored Building Tiles",
                 indexFormat = UnityEngine.Rendering.IndexFormat.UInt32
             };
-            combinedBuildingVisualMesh.CombineMeshes(combines.ToArray(), true, true, false);
+            combinedBuildingVisualMesh.CombineMeshes(buildingVisualCombines.ToArray(), true, true, false);
+            buildingVisualCombines.Clear();
             combinedBuildingVisualMesh.RecalculateBounds();
 
             var meshFilter = combinedBuildingVisualObject.GetComponent<MeshFilter>();
             meshFilter.sharedMesh = combinedBuildingVisualMesh;
             var meshRenderer = combinedBuildingVisualObject.GetComponent<MeshRenderer>();
             meshRenderer.sharedMaterial = GetBuildingPlacementMaterial();
-            meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            meshRenderer.receiveShadows = false;
+            meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+            meshRenderer.receiveShadows = true;
             combinedBuildingVisualObject.SetActive(true);
-            SetIndividualBuildingVisualRenderersEnabled(false);
-        }
-
-        private void SetIndividualBuildingVisualRenderersEnabled(bool enabled)
-        {
-            foreach (var entry in placedCells)
+            foreach (var renderer in batchedBuildingRenderers)
             {
-                var placed = entry.Value;
-                if (placed == null)
-                {
-                    continue;
-                }
-
-                var detail = placed.transform.Find("Building Tile Detail");
-                if (detail == null)
-                {
-                    continue;
-                }
-
-                var renderers = detail.GetComponentsInChildren<MeshRenderer>(true);
-                for (var index = 0; index < renderers.Length; index++)
-                {
-                    if (renderers[index] != null)
-                    {
-                        if (!enabled && renderers[index].GetComponentInParent<MissingBuildingTileDiagnostic>() != null)
-                        {
-                            continue;
-                        }
-
-                        renderers[index].enabled = enabled;
-                    }
-                }
+                renderer.enabled = false;
             }
         }
 
@@ -6727,6 +6056,7 @@ namespace PillarsAbove
             }
             placedCells.Clear();
             placedCellSurfaces.Clear();
+            batchedBuildingRenderers.Clear();
             if (buildingVisualBatchCoroutine != null)
             {
                 StopCoroutine(buildingVisualBatchCoroutine);
@@ -6758,16 +6088,6 @@ namespace PillarsAbove
             var existing = generatedRoot.Find("Runtime Placed Cells");
             placementRoot = existing != null ? existing : new GameObject("Runtime Placed Cells").transform;
             placementRoot.SetParent(generatedRoot, false);
-        }
-
-        private Material GetTerrainPlacementMaterial()
-        {
-            if (terrainPlacementMaterial == null)
-            {
-                terrainPlacementMaterial = CreateMaterial("Runtime Terrain Placement", terrainPlacementColor, 0f, 0.12f);
-                ConfigureOpaquePlacementMaterial(terrainPlacementMaterial, terrainPlacementColor);
-            }
-            return terrainPlacementMaterial;
         }
 
         private Material GetBuildingPlacementMaterial()
@@ -6869,64 +6189,9 @@ namespace PillarsAbove
             return cellCorners;
         }
 
-        private Mesh BuildPlacedCellMesh(Vector3[] corners, Vector3 normal, float surfaceOffset, float depth, string meshName)
-        {
-            var mesh = new Mesh { name = meshName };
-            var cellCorners = BuildExtrudedPlacementCellCorners(corners, normal, surfaceOffset, depth);
-
-            var vertices = new Vector3[24];
-            var triangles = new int[36];
-            WritePlacedFace(vertices, triangles, 0, cellCorners[0], cellCorners[1], cellCorners[2], cellCorners[3]);
-            WritePlacedFace(vertices, triangles, 1, cellCorners[4], cellCorners[7], cellCorners[6], cellCorners[5]);
-            WritePlacedFace(vertices, triangles, 2, cellCorners[0], cellCorners[4], cellCorners[5], cellCorners[1]);
-            WritePlacedFace(vertices, triangles, 3, cellCorners[1], cellCorners[5], cellCorners[6], cellCorners[2]);
-            WritePlacedFace(vertices, triangles, 4, cellCorners[2], cellCorners[6], cellCorners[7], cellCorners[3]);
-            WritePlacedFace(vertices, triangles, 5, cellCorners[3], cellCorners[7], cellCorners[4], cellCorners[0]);
-            mesh.vertices = vertices;
-            mesh.triangles = triangles;
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
-        private Mesh BuildPlacedCellMesh(Vector3[] cellCorners, string meshName)
-        {
-            var mesh = new Mesh { name = meshName };
-            var vertices = new Vector3[24];
-            var triangles = new int[36];
-            WritePlacedFace(vertices, triangles, 0, cellCorners[0], cellCorners[1], cellCorners[2], cellCorners[3]);
-            WritePlacedFace(vertices, triangles, 1, cellCorners[4], cellCorners[7], cellCorners[6], cellCorners[5]);
-            WritePlacedFace(vertices, triangles, 2, cellCorners[0], cellCorners[4], cellCorners[5], cellCorners[1]);
-            WritePlacedFace(vertices, triangles, 3, cellCorners[1], cellCorners[5], cellCorners[6], cellCorners[2]);
-            WritePlacedFace(vertices, triangles, 4, cellCorners[2], cellCorners[6], cellCorners[7], cellCorners[3]);
-            WritePlacedFace(vertices, triangles, 5, cellCorners[3], cellCorners[7], cellCorners[4], cellCorners[0]);
-            mesh.vertices = vertices;
-            mesh.triangles = triangles;
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
-        private void WritePlacedFace(Vector3[] vertices, int[] triangles, int faceIndex, Vector3 a, Vector3 b, Vector3 c, Vector3 d)
-        {
-            var vertexBase = faceIndex * 4;
-            vertices[vertexBase] = generatedRoot.InverseTransformPoint(a);
-            vertices[vertexBase + 1] = generatedRoot.InverseTransformPoint(b);
-            vertices[vertexBase + 2] = generatedRoot.InverseTransformPoint(c);
-            vertices[vertexBase + 3] = generatedRoot.InverseTransformPoint(d);
-            var triangleBase = faceIndex * 6;
-            triangles[triangleBase] = vertexBase;
-            triangles[triangleBase + 1] = vertexBase + 1;
-            triangles[triangleBase + 2] = vertexBase + 2;
-            triangles[triangleBase + 3] = vertexBase;
-            triangles[triangleBase + 4] = vertexBase + 2;
-            triangles[triangleBase + 5] = vertexBase + 3;
-        }
-
 #if UNITY_EDITOR
         public GameObject EditorTestPlaceUnifiedCell(Vector3[] cellCorners, Vector3 primarySurfaceNormal, string placementKey, bool useSurfacePlanes = true)
         {
-            placementMode = PlacementMode.Building;
             editorTestUseSurfacePlanesForNextBuildingVisual = useSurfacePlanes;
             var normal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.forward;
             var hit = new GridSurfaceHit
@@ -6946,7 +6211,6 @@ namespace PillarsAbove
 
         public GameObject EditorTestPlaceSurfaceCell(Vector3[] surfaceCorners, Vector3 primarySurfaceNormal, string placementKey)
         {
-            placementMode = PlacementMode.Building;
             var normal = primarySurfaceNormal.sqrMagnitude > 0.000001f ? primarySurfaceNormal.normalized : Vector3.forward;
             var hit = new GridSurfaceHit
             {
@@ -6964,7 +6228,6 @@ namespace PillarsAbove
 
         public GameObject EditorTestPlaceFromWorldRay(Ray ray, out string placementKey, out int meshQuadIndex)
         {
-            placementMode = PlacementMode.Building;
             placementKey = string.Empty;
             meshQuadIndex = -1;
             Physics.SyncTransforms();
@@ -6999,7 +6262,6 @@ namespace PillarsAbove
             Vector3[] targetCellCorners,
             string placementKey)
         {
-            placementMode = PlacementMode.Building;
             var surface = placed != null ? placed.GetComponent<GeneratedPlacedCellSurface>() : null;
             if (surface == null)
             {
@@ -7038,7 +6300,6 @@ namespace PillarsAbove
             out string placementKey,
             out Vector3[] cellCorners)
         {
-            placementMode = PlacementMode.Building;
             placementKey = string.Empty;
             cellCorners = null;
             if (quadIndex < 0 || quadIndex >= Quads.Count)
@@ -7069,6 +6330,9 @@ namespace PillarsAbove
         }
 
         public int EditorTestQuadCount => Quads.Count;
+
+        public BuildingTileV2Placement.FootprintSector[][] EditorTestQuadFootprint(int quadIndex) =>
+            placementFootprints[Quads[quadIndex].Id];
 
         public int EditorTestVerticalBandCount => pillarVerticalBands;
 
@@ -7116,7 +6380,6 @@ namespace PillarsAbove
             out Vector3[] resolvedCellCorners,
             out Vector3 resolvedSurfaceNormal)
         {
-            placementMode = PlacementMode.Building;
             placementKey = string.Empty;
             resolvedCellCorners = null;
             resolvedSurfaceNormal = Vector3.zero;
@@ -7168,73 +6431,20 @@ namespace PillarsAbove
         {
             get
             {
-                var filter = pillarSurfaceObject != null ? pillarSurfaceObject.GetComponent<MeshFilter>() : null;
-                return filter != null && filter.sharedMesh != null ? filter.sharedMesh.vertexCount : 0;
+                var count = 0;
+                foreach (var chunk in pillarSurfaceChunks.Values) count += chunk.Mesh.vertexCount;
+                return count;
             }
         }
-        public int EditorTestPillarColliderVertexCount
+
+        public int EditorTestPillarBuildingTileCellCount
         {
             get
             {
-                var collider = pillarSurfaceObject != null ? pillarSurfaceObject.GetComponent<MeshCollider>() : null;
-                return collider != null && collider.sharedMesh != null ? collider.sharedMesh.vertexCount : 0;
+                var count = 0;
+                foreach (var chunk in pillarSurfaceChunks.Values) count += chunk.SurfaceCellCount;
+                return count;
             }
-        }
-        public int EditorTestPillarBuildingTileCellCount => pillarBuildingTileCellCount;
-        public string EditorTestFirstPillarBuildingTilePrefabName
-        {
-            get
-            {
-                foreach (var entry in visiblePillarBuildingTileCells)
-                {
-                    var root = entry.Value != null ? entry.Value.transform : null;
-                    if (root == null)
-                    {
-                        continue;
-                    }
-
-                    for (var childIndex = 0; childIndex < root.childCount; childIndex++)
-                    {
-                        var childName = root.GetChild(childIndex).name;
-                        var marker = childName.IndexOf(" V31_", StringComparison.Ordinal);
-                        if (marker < 0)
-                        {
-                            continue;
-                        }
-
-                        var start = marker + 1;
-                        var rotation = childName.IndexOf(" r", start, StringComparison.Ordinal);
-                        return rotation > start ? childName.Substring(start, rotation - start) : childName.Substring(start);
-                    }
-                }
-
-                return string.Empty;
-            }
-        }
-
-        public int EditorTestFirstPillarBuildingTileChildCount
-        {
-            get
-            {
-                foreach (var entry in visiblePillarBuildingTileCells)
-                {
-                    var root = entry.Value != null ? entry.Value.transform : null;
-                    if (root == null)
-                    {
-                        continue;
-                    }
-
-                    return root.childCount;
-                }
-
-                return 0;
-            }
-        }
-
-        public void EditorTestUpdateVisiblePillarCells()
-        {
-            hasPillarVisibilityCameraState = false;
-            UpdateVisiblePillarCells();
         }
 
         public void EditorTestResetActiveCellOutlineBuildCount()

@@ -4,18 +4,10 @@ using UnityEngine;
 namespace PillarsAbove.BuildingTiles
 {
     /// <summary>
-    /// Townscaper-style kit-of-parts block assembly. Each placement cell ("block") is split into 8
-    /// octants. For every octant the correct part is chosen from the BuildingTilesV2 kit by matching
-    /// its open/closed faces to the octant's required pattern:
-    ///   - the 3 interior faces (toward the block center) are always OPEN, so the 8 octants merge into
-    ///     one coherent solid block with no internal walls;
-    ///   - each of the 3 exterior faces is OPEN when a neighboring block shares it, otherwise CLOSED
-    ///     (a solid outer wall).
-    /// The kit (1 solid, 8 corner pieces, 14 edge pieces, 6 open connectors) supplies an exact part
-    /// for the common configurations. Placing or removing a block re-evaluates neighbor blocks so
-    /// shared faces open or close and adjacent blocks stay connected.
+    /// Selects a prefab for each exposed octant and deforms it to the placement cell.
+    /// Shared faces are suppressed and affected neighbors are updated when occupancy changes.
     /// </summary>
-    public static class BuildingTileV2Placement
+    public static partial class BuildingTileV2Placement
     {
         public const float RemoveAnimationDuration = 0.34f;
 
@@ -58,11 +50,25 @@ namespace PillarsAbove.BuildingTiles
             public Vector3[] WorldCorners;
             public Transform Container;
             public Material Material;
-            public bool UseSurfacePlanes;
-            public bool HasPrimarySurfaceNormal;
-            public Vector3 PrimarySurfaceNormal;
+            public TileCellContext SolidContext;
+            public FootprintSector[][] Footprint;
+            public List<GameObject> SharedVisuals;
             public bool HasVisualSignature;
             public string VisualSignature;
+        }
+
+        public readonly struct FootprintSector
+        {
+            public readonly Vector3 EdgeA;
+            public readonly Vector3 EdgeB;
+            public readonly Vector3 Center;
+
+            public FootprintSector(Vector3 edgeA, Vector3 edgeB, Vector3 center)
+            {
+                EdgeA = edgeA;
+                EdgeB = edgeB;
+                Center = center;
+            }
         }
 
         private struct TileSelection
@@ -70,6 +76,7 @@ namespace PillarsAbove.BuildingTiles
             public GameObject Prefab;
             public int Rotation;
             public TileFace OpenFaces;
+            public TileFace SurfaceFaces;
         }
 
         private struct PrefabMetricKey
@@ -105,11 +112,143 @@ namespace PillarsAbove.BuildingTiles
             public readonly bool[] HasSurfaceCentroid = new bool[6];
         }
 
+        internal sealed class SurfaceMeshBuilder
+        {
+            private readonly Dictionary<TileFace, List<(Vector3[] Points, Vector3[] Normals, int[] Triangles)>> sourceMeshes =
+                new Dictionary<TileFace, List<(Vector3[], Vector3[], int[])>>();
+            private readonly List<Vector3> vertices = new List<Vector3>();
+            private readonly List<Vector3> normals = new List<Vector3>();
+            private readonly List<int> triangles = new List<int>();
+
+            internal void AppendCell(Vector3[] corners, TileFace exterior, TileFace carvedFaces)
+            {
+                for (var octant = 0; octant < OctantUVW.Length; octant++)
+                {
+                    var uvw = OctantUVW[octant];
+                    var outward = Faces6[ExteriorFaceIndex[0, (int)uvw.x]] |
+                        Faces6[ExteriorFaceIndex[1, (int)uvw.y]] |
+                        Faces6[ExteriorFaceIndex[2, (int)uvw.z]];
+                    var faces = exterior & outward;
+                    if (faces == TileFace.None) continue;
+
+                    var octantCorners = OctantWorldCorners(corners, octant);
+                    if ((carvedFaces & outward) == TileFace.None)
+                    {
+                        AppendOctant(octantCorners, faces);
+                        continue;
+                    }
+
+                    foreach (var face in Faces6)
+                    {
+                        if ((face & faces) != 0) AppendOctant(octantCorners, face);
+                    }
+                }
+            }
+
+            internal void WriteMesh(Mesh mesh)
+            {
+                mesh.Clear();
+                mesh.SetVertices(vertices);
+                mesh.SetNormals(normals);
+                mesh.SetTriangles(triangles, 0);
+                vertices.Clear();
+                normals.Clear();
+                triangles.Clear();
+            }
+
+            private void AppendOctant(Vector3[] corners, TileFace faces)
+            {
+                if (!sourceMeshes.TryGetValue(faces, out var sources))
+                {
+                    sources = GetSurfaceSources(faces);
+                    sourceMeshes.Add(faces, sources);
+                }
+
+                var reverse = IsLeftHanded(corners);
+                foreach (var (points, sourceNormals, indices) in sources)
+                {
+                    var start = vertices.Count;
+                    for (var index = 0; index < points.Length; index++)
+                    {
+                        var point = points[index];
+                        vertices.Add(Trilinear(corners, point.x, point.y, point.z));
+                        normals.Add(DeformSurfaceNormal(corners, point, sourceNormals[index], reverse));
+                    }
+                    for (var index = 0; index < indices.Length; index += 3)
+                    {
+                        triangles.Add(start + indices[index]);
+                        triangles.Add(start + indices[index + (reverse ? 2 : 1)]);
+                        triangles.Add(start + indices[index + (reverse ? 1 : 2)]);
+                    }
+                }
+            }
+
+            private static List<(Vector3[], Vector3[], int[])> GetSurfaceSources(TileFace faces)
+            {
+                var sources = new List<(Vector3[], Vector3[], int[])>();
+                var catalog = LoadCatalog();
+                if (catalog == null) return sources;
+                var selection = SelectSurfaceRole(catalog, faces);
+                var prefab = selection.Prefab;
+                if (prefab == null) return sources;
+
+                var bounds = SelectionSourceBounds(selection);
+                var rootToLocal = prefab.transform.worldToLocalMatrix;
+                var rotation = SourceRotation(selection.Rotation);
+                foreach (var filter in prefab.GetComponentsInChildren<MeshFilter>(true))
+                {
+                    var source = filter.sharedMesh;
+                    if (source == null) continue;
+                    var matrix = rootToLocal * filter.transform.localToWorldMatrix;
+                    var normalMatrix = matrix.inverse.transpose;
+                    var points = source.vertices;
+                    var normals = source.normals;
+                    var indices = source.triangles;
+                    if (normals.Length != points.Length)
+                    {
+                        normals = new Vector3[points.Length];
+                        for (var index = 0; index < indices.Length; index += 3)
+                        {
+                            var a = indices[index];
+                            var b = indices[index + 1];
+                            var c = indices[index + 2];
+                            var normal = Vector3.Cross(points[b] - points[a], points[c] - points[a]);
+                            normals[a] += normal;
+                            normals[b] += normal;
+                            normals[c] += normal;
+                        }
+                    }
+                    var scale = bounds.size;
+                    if (scale.x < 1e-6f) scale.x = 1f;
+                    if (scale.y < 1e-6f) scale.y = 1f;
+                    if (scale.z < 1e-6f) scale.z = 1f;
+                    for (var index = 0; index < points.Length; index++)
+                    {
+                        points[index] = SurfaceCoordinates(rotation * matrix.MultiplyPoint3x4(points[index]), bounds, faces);
+                        normals[index] = Vector3.Scale(rotation * normalMatrix.MultiplyVector(normals[index]), scale);
+                    }
+                    sources.Add((points, normals, indices));
+                }
+                return sources;
+            }
+
+            private static Vector3 DeformSurfaceNormal(Vector3[] corners, Vector3 point, Vector3 normal, bool reverse)
+            {
+                // The three derivatives form the local frame of the nonuniform warp.
+                var a = Trilinear(corners, 1f, point.y, point.z) - Trilinear(corners, 0f, point.y, point.z);
+                var b = Trilinear(corners, point.x, 1f, point.z) - Trilinear(corners, point.x, 0f, point.z);
+                var c = Trilinear(corners, point.x, point.y, 1f) - Trilinear(corners, point.x, point.y, 0f);
+                var result = Vector3.Cross(b, c) * normal.x + Vector3.Cross(c, a) * normal.y + Vector3.Cross(a, b) * normal.z;
+                return reverse ? -result.normalized : result.normalized;
+            }
+        }
+
         public sealed class TileCellContext
         {
             private readonly Dictionary<string, Vector3[]> worldCells = new Dictionary<string, Vector3[]>();
-            private readonly Dictionary<string, List<string>> vertexCells = new Dictionary<string, List<string>>();
-            private readonly Dictionary<string, int> faceCounts = new Dictionary<string, int>();
+            private readonly Dictionary<Vector3Int, List<string>> vertexCells = new Dictionary<Vector3Int, List<string>>();
+            private readonly Dictionary<CellFaceKey, int> faceCounts = new Dictionary<CellFaceKey, int>();
+            private readonly HashSet<CellFaceKey> carvedFaces = new HashSet<CellFaceKey>();
 
             public int Count => worldCells.Count;
 
@@ -118,6 +257,48 @@ namespace PillarsAbove.BuildingTiles
                 worldCells.Clear();
                 vertexCells.Clear();
                 faceCounts.Clear();
+                carvedFaces.Clear();
+            }
+
+            public void AddCarvedCell(Vector3[] worldCorners)
+            {
+                for (var face = 0; face < Faces6.Length; face++)
+                {
+                    carvedFaces.Add(FaceKey(worldCorners, face));
+                }
+            }
+
+            public bool CarveCell(string key)
+            {
+                if (!worldCells.TryGetValue(key, out var corners))
+                {
+                    return false;
+                }
+
+                worldCells.Remove(key);
+                for (var face = 0; face < Faces6.Length; face++)
+                {
+                    var faceKey = FaceKey(corners, face);
+                    carvedFaces.Add(faceKey);
+                    if (faceCounts[faceKey] == 1) faceCounts.Remove(faceKey);
+                    else faceCounts[faceKey]--;
+                }
+
+                foreach (var corner in corners)
+                {
+                    var vertexKey = VertexKey(corner);
+                    if (vertexCells.TryGetValue(vertexKey, out var owners))
+                    {
+                        owners.Remove(key);
+                        if (owners.Count == 0) vertexCells.Remove(vertexKey);
+                    }
+                }
+                return true;
+            }
+
+            internal bool IsCarvedFace(Vector3[] worldCorners, int faceIndex)
+            {
+                return carvedFaces.Contains(FaceKey(worldCorners, faceIndex));
             }
 
             public void AddCell(string key, Vector3[] worldCorners)
@@ -156,25 +337,33 @@ namespace PillarsAbove.BuildingTiles
                 return worldCells.TryGetValue(key, out worldCorners);
             }
 
-            internal bool TryGetVertexCells(string vertexKey, out List<string> cellKeys)
+            internal bool TryGetVertexCells(Vector3Int vertexKey, out List<string> cellKeys)
             {
                 return vertexCells.TryGetValue(vertexKey, out cellKeys);
             }
 
             internal bool IsFaceShared(Vector3[] worldCorners, int faceIndex)
             {
-                return worldCorners != null &&
-                       faceCounts.TryGetValue(FaceKey(worldCorners, faceIndex), out var count) &&
-                       count >= 2;
+                var key = FaceKey(worldCorners, faceIndex);
+                // A building joins the stone on its own side. Keep the stone behind the
+                // rounded tile so its recessed edges cannot expose the pillar interior.
+                return faceCounts.TryGetValue(key, out var count) && count >= 2;
             }
+
+            internal bool HasFace(Vector3[] worldCorners, int faceIndex)
+            {
+                return faceCounts.ContainsKey(FaceKey(worldCorners, faceIndex));
+            }
+
         }
 
         private static readonly Dictionary<string, CellRecord> cells = new Dictionary<string, CellRecord>();
-        private static readonly Dictionary<string, int> cellFaceCount = new Dictionary<string, int>();
-        private static readonly Dictionary<string, List<string>> cellFaceCells = new Dictionary<string, List<string>>();
-        private static readonly Dictionary<string, List<string>> cellVertexCells = new Dictionary<string, List<string>>();
+        private static readonly Dictionary<CellFaceKey, int> cellFaceCount = new Dictionary<CellFaceKey, int>();
+        private static readonly Dictionary<CellFaceKey, List<string>> cellFaceCells = new Dictionary<CellFaceKey, List<string>>();
+        private static readonly Dictionary<Vector3Int, List<string>> cellVertexCells = new Dictionary<Vector3Int, List<string>>();
         private static BuildingTileCatalog cachedCatalog;
         private static Material missingTileMaterial;
+        private static readonly Dictionary<TileFace, TileSelection> surfaceSelectionCache = new Dictionary<TileFace, TileSelection>();
         private static readonly Dictionary<TileFace, TileSelection> planeSelectionCache = new Dictionary<TileFace, TileSelection>();
         private static readonly Dictionary<PrefabMetricKey, PrefabReferenceMetrics> prefabMetricsCache = new Dictionary<PrefabMetricKey, PrefabReferenceMetrics>();
 #if UNITY_EDITOR
@@ -188,7 +377,9 @@ namespace PillarsAbove.BuildingTiles
             string name,
             string cellKey,
             Vector3? primarySurfaceNormal = null,
-            bool useSurfacePlanes = true)
+            bool useSurfacePlanes = true,
+            TileCellContext solidContext = null,
+            FootprintSector[][] footprint = null)
         {
             if (parent == null || worldCellCorners == null || worldCellCorners.Length != 8)
             {
@@ -212,31 +403,34 @@ namespace PillarsAbove.BuildingTiles
             container.transform.position = Average(worldCellCorners);
             container.transform.localRotation = Quaternion.identity;
             container.transform.localScale = Vector3.one;
-            var animator = container.AddComponent<ElasticPlacedCellAnimator>();
 
             cells[cellKey] = new CellRecord
             {
                 WorldCorners = (Vector3[])worldCellCorners.Clone(),
                 Container = container.transform,
                 Material = material,
-                UseSurfacePlanes = false,
-                HasPrimarySurfaceNormal = primarySurfaceNormal.HasValue && primarySurfaceNormal.Value.sqrMagnitude > 0.000001f,
-                PrimarySurfaceNormal = primarySurfaceNormal.HasValue && primarySurfaceNormal.Value.sqrMagnitude > 0.000001f
-                    ? primarySurfaceNormal.Value.normalized
-                    : Vector3.zero
+                SolidContext = solidContext,
+                Footprint = footprint?.Length == 4 ? footprint : null
             };
 
             var gainedNeighbors = RegisterCellFaces(cellKey, worldCellCorners);
-            SpawnOctantsForCell(cellKey);
-            animator.PlayPlace();
+            var joints = new Dictionary<Vector3Int, VertexJoint>();
+            SpawnOctantsForCell(cellKey, joints);
+            if (solidContext == null)
+            {
+                container.AddComponent<ElasticPlacedCellAnimator>().PlayPlace();
+            }
 
             // Re-evaluate every block that just gained this cell as a neighbor.
             foreach (var neighborKey in gainedNeighbors)
             {
-                if (cells.ContainsKey(neighborKey))
+                if (cells.TryGetValue(neighborKey, out var neighbor))
                 {
-                    SpawnOctantsForCell(neighborKey);
-                    PlayNeighborPulse(cells[neighborKey].Container);
+                    SpawnOctantsForCell(neighborKey, joints);
+                    if (neighbor.SolidContext == null)
+                    {
+                        PlayNeighborPulse(neighbor.Container);
+                    }
                 }
             }
             return container;
@@ -249,40 +443,7 @@ namespace PillarsAbove.BuildingTiles
             string name,
             string cellKey)
         {
-            if (parent == null || worldCellCorners == null || worldCellCorners.Length != 8)
-            {
-                return null;
-            }
-
-            var catalog = LoadCatalog();
-            if (catalog == null || catalog.Prefabs.Count == 0)
-            {
-                return null;
-            }
-
-            var container = new GameObject(name);
-            container.transform.SetParent(parent, false);
-            container.transform.position = Average(worldCellCorners);
-            container.transform.localRotation = Quaternion.identity;
-            container.transform.localScale = Vector3.one;
-
-            for (var octant = 0; octant < 8; octant++)
-            {
-                if (!TryGetIsolatedVertexOccupancyMask(worldCellCorners, octant, out var occupancyMask))
-                {
-                    continue;
-                }
-
-                var selection = SelectTileForMask(catalog, occupancyMask, cellKey, octant, 1);
-                SpawnOctantTile(
-                    container.transform,
-                    OctantWorldCorners(worldCellCorners, octant),
-                    selection,
-                    material,
-                    "Octant " + octant);
-            }
-
-            return container;
+            return SpawnContextualOctantCell(parent, worldCellCorners, material, name, cellKey, null);
         }
 
         public static GameObject SpawnContextualOctantCell(
@@ -312,21 +473,23 @@ namespace PillarsAbove.BuildingTiles
 
             for (var octant = 0; octant < 8; octant++)
             {
-                if (!TryGetContextOctantMask(context, worldCellCorners, octant, out var occupancyMask, out var occupancyQuadrants))
+                var exterior = GetExposedOctantFaces(worldCellCorners, octant, context != null ? context.IsFaceShared : null);
+                if (exterior == TileFace.None)
                 {
                     continue;
                 }
 
-                occupancyQuadrants = Mathf.Max(1, occupancyQuadrants);
-                var selection = occupancyQuadrants == 1
-                    ? SelectPlaneTile(catalog, SingleFace(occupancyMask))
-                    : SelectTileForMask(catalog, occupancyMask, cellKey, octant, occupancyQuadrants);
-                SpawnOctantTile(
-                    container.transform,
-                    OctantWorldCorners(worldCellCorners, octant),
-                    selection,
-                    material,
-                    "Octant " + octant);
+                var selection = SelectSurfaceRole(catalog, exterior);
+                var octantCorners = OctantWorldCorners(worldCellCorners, octant);
+                if (TouchesCarvedFace(context, worldCellCorners, octant))
+                {
+                    SpawnPlanarOctant(container.transform, octantCorners, catalog, exterior, material,
+                        "Carved Octant " + octant);
+                }
+                else
+                {
+                    SpawnOctantTile(container.transform, octantCorners, selection, material, "Octant " + octant);
+                }
             }
 
             return container;
@@ -349,18 +512,23 @@ namespace PillarsAbove.BuildingTiles
             var signature = "context-octants:";
             for (var octant = 0; octant < 8; octant++)
             {
-                if (!TryGetContextOctantMask(context, worldCellCorners, octant, out var occupancyMask, out var occupancyQuadrants))
+                var exterior = GetExposedOctantFaces(worldCellCorners, octant, context != null ? context.IsFaceShared : null);
+                if (exterior == TileFace.None)
                 {
                     signature += octant + "=empty;";
                     continue;
                 }
 
-                occupancyQuadrants = Mathf.Max(1, occupancyQuadrants);
-                var selection = occupancyQuadrants == 1
-                    ? SelectPlaneTile(catalog, SingleFace(occupancyMask))
-                    : SelectTileForMask(catalog, occupancyMask, cellKey, octant, occupancyQuadrants);
+                if (TouchesCarvedFace(context, worldCellCorners, octant))
+                {
+                    hasVisibleTile = true;
+                    signature += octant + "=carved/" + exterior + ";";
+                    continue;
+                }
+
+                var selection = SelectSurfaceRole(catalog, exterior);
                 hasVisibleTile |= selection.Prefab != null;
-                signature += octant + "=" + occupancyMask + "/" + occupancyQuadrants + "/" + PrefabSignature(selection.Prefab) + ";";
+                signature += octant + "=" + exterior + "/" + PrefabSignature(selection.Prefab) + ";";
             }
 
             return signature;
@@ -594,6 +762,11 @@ namespace PillarsAbove.BuildingTiles
 
             var lostNeighbors = UnregisterCellFaces(cellKey, record.WorldCorners);
             cells.Remove(cellKey);
+            if (record.SharedVisuals != null)
+            {
+                foreach (var visual in record.SharedVisuals) DestroyTileInstance(visual);
+                record.SharedVisuals.Clear();
+            }
             if (record.Container != null)
             {
                 var animator = record.Container.GetComponent<ElasticPlacedCellAnimator>();
@@ -604,12 +777,16 @@ namespace PillarsAbove.BuildingTiles
                 animator.PlayRemoveAndDestroy();
             }
 
+            var joints = new Dictionary<Vector3Int, VertexJoint>();
             foreach (var neighborKey in lostNeighbors)
             {
-                if (cells.ContainsKey(neighborKey))
+                if (cells.TryGetValue(neighborKey, out var neighbor))
                 {
-                    SpawnOctantsForCell(neighborKey);
-                    PlayNeighborPulse(cells[neighborKey].Container);
+                    SpawnOctantsForCell(neighborKey, joints);
+                    if (neighbor.SolidContext == null)
+                    {
+                        PlayNeighborPulse(neighbor.Container);
+                    }
                 }
             }
         }
@@ -620,6 +797,36 @@ namespace PillarsAbove.BuildingTiles
             cellFaceCount.Clear();
             cellFaceCells.Clear();
             cellVertexCells.Clear();
+            surfaceSelectionCache.Clear();
+            insideCornerPrefab = null;
+            vertexJointCatalog = null;
+            vertexJointRules.Clear();
+            radialPrefabs.Clear();
+        }
+
+        public static bool RefreshCellsTouching(Vector3[] corners)
+        {
+            var neighbors = new HashSet<string>();
+            for (var face = 0; face < Faces6.Length; face++)
+            {
+                if (cellFaceCells.TryGetValue(FaceKey(corners, face), out var keys))
+                {
+                    neighbors.UnionWith(keys);
+                }
+            }
+            foreach (var corner in corners)
+            {
+                if (cellVertexCells.TryGetValue(VertexKey(corner), out var keys))
+                {
+                    neighbors.UnionWith(keys);
+                }
+            }
+            var joints = new Dictionary<Vector3Int, VertexJoint>();
+            foreach (var key in neighbors)
+            {
+                SpawnOctantsForCell(key, joints);
+            }
+            return neighbors.Count != 0;
         }
 
         private static BuildingTileCatalog LoadCatalog()
@@ -710,7 +917,7 @@ namespace PillarsAbove.BuildingTiles
             }
             return lost;
         }
-        private static void SpawnOctantsForCell(string cellKey)
+        private static void SpawnOctantsForCell(string cellKey, Dictionary<Vector3Int, VertexJoint> joints)
         {
             if (!cells.TryGetValue(cellKey, out var record)) return;
             if (record.Container == null) return;
@@ -725,29 +932,57 @@ namespace PillarsAbove.BuildingTiles
                 return;
             }
 
-            var forcedSharedFaces = ForcedSharedFacesForPlacedCell(record);
             var octantSelections = new TileSelection[8];
             var octantVisible = new bool[8];
+            var cornerCaps = new InsideCornerCap[8];
+            var vertexJoints = new VertexJoint[8];
+            var cornerPrefab = LoadInsideCornerPrefab(catalog);
             var signatureBuilder = "octants:";
             for (var octant = 0; octant < 8; octant++)
             {
-                if (!TryGetCellOctantMask(
-                    record.WorldCorners,
-                    octant,
-                    IsFaceShared,
-                    forcedSharedFaces,
-                    out var occupancyMask,
-                    out var occupancyQuadrants))
+                var vertex = VertexKey(record.WorldCorners[octant]);
+                if (!joints.TryGetValue(vertex, out var joint))
+                {
+                    joint = GetVertexJoint(vertex, catalog);
+                    joints.Add(vertex, joint);
+                }
+                if (joint != null)
+                {
+                    if (joint.Owner == cellKey)
+                    {
+                        vertexJoints[octant] = joint;
+                        signatureBuilder += octant + "=joint/" + joint.Mask + "/" + PrefabSignature(joint.Rule.Prefab) + ";";
+                    }
+                    else
+                    {
+                        signatureBuilder += octant + "=joint-participant;";
+                    }
+                    continue;
+                }
+                if (cornerPrefab != null && TryGetInsideCorner(record.WorldCorners[octant], out var corner))
+                {
+                    if (corner.AnchorKey == cellKey)
+                    {
+                        cornerCaps[octant] = corner;
+                        signatureBuilder += octant + "=inside/" + corner.ArmAKey + "/" + corner.ArmBKey + ";";
+                    }
+                    else
+                    {
+                        signatureBuilder += octant + "=inside-participant;";
+                    }
+                    continue;
+                }
+
+                var exterior = GetPlacedOctantFaces(record, octant);
+                if (exterior == TileFace.None)
                 {
                     continue;
                 }
 
-                var selection = occupancyQuadrants == 1
-                    ? SelectPlaneTile(catalog, SingleFace(occupancyMask))
-                    : SelectTileForMask(catalog, occupancyMask, cellKey, octant, occupancyQuadrants);
+                var selection = SelectSurfaceRole(catalog, exterior);
                 octantVisible[octant] = true;
                 octantSelections[octant] = selection;
-                signatureBuilder += octant + "=" + occupancyMask + "/" + occupancyQuadrants + "/" + PrefabSignature(selection.Prefab) + ";";
+                signatureBuilder += octant + "=" + exterior + "/" + PrefabSignature(selection.Prefab) + ";";
             }
             if (!PrepareVisualRebuild(record, signatureBuilder))
             {
@@ -757,6 +992,16 @@ namespace PillarsAbove.BuildingTiles
 
             for (var octant = 0; octant < 8; octant++)
             {
+                if (vertexJoints[octant] != null)
+                {
+                    SpawnVertexJoint(record, octant, vertexJoints[octant]);
+                    continue;
+                }
+                if (cornerCaps[octant] != null)
+                {
+                    SpawnInsideCornerCap(record, cornerPrefab, octant, cornerCaps[octant]);
+                    continue;
+                }
                 if (!octantVisible[octant])
                 {
                     continue;
@@ -769,6 +1014,12 @@ namespace PillarsAbove.BuildingTiles
             record.Container.localScale = animatedScale;
         }
 
+        private static TileFace GetPlacedOctantFaces(CellRecord record, int octant)
+        {
+            return GetExposedOctantFaces(record.WorldCorners, octant, (corners, face) =>
+                IsFaceShared(corners, face) || (record.SolidContext != null && record.SolidContext.HasFace(corners, face)));
+        }
+
         private static bool PrepareVisualRebuild(CellRecord record, string signature)
         {
             if (record.HasVisualSignature && string.Equals(record.VisualSignature, signature, System.StringComparison.Ordinal))
@@ -778,6 +1029,7 @@ namespace PillarsAbove.BuildingTiles
 
             record.VisualSignature = signature;
             record.HasVisualSignature = true;
+            record.SharedVisuals?.Clear();
             for (var i = record.Container.childCount - 1; i >= 0; i--)
             {
                 DestroyTileInstance(record.Container.GetChild(i).gameObject);
@@ -801,119 +1053,87 @@ namespace PillarsAbove.BuildingTiles
 
         private delegate bool FaceSharedPredicate(Vector3[] cellCorners, int faceIndex);
 
-        private static bool TryGetContextOctantMask(
-            TileCellContext context,
-            Vector3[] cellCorners,
-            int octant,
-            out TileFace mask,
-            out int visibleExteriorFaces)
+        private static TileFace GetExposedOctantFaces(Vector3[] corners, int octant, FaceSharedPredicate isFaceShared)
         {
-            return TryGetCellOctantMask(
-                cellCorners,
-                octant,
-                context != null ? new FaceSharedPredicate(context.IsFaceShared) : null,
-                TileFace.None,
-                out mask,
-                out visibleExteriorFaces);
+            var uvw = OctantUVW[octant];
+            var x = ExteriorFaceIndex[0, uvw.x > 0.5f ? 1 : 0];
+            var y = ExteriorFaceIndex[1, uvw.y > 0.5f ? 1 : 0];
+            var z = ExteriorFaceIndex[2, uvw.z > 0.5f ? 1 : 0];
+            var exposed = TileFace.None;
+            if (isFaceShared == null || !isFaceShared(corners, x)) exposed |= Faces6[x];
+            if (isFaceShared == null || !isFaceShared(corners, y)) exposed |= Faces6[y];
+            if (isFaceShared == null || !isFaceShared(corners, z)) exposed |= Faces6[z];
+            return exposed;
         }
 
-        private static bool TryGetCellOctantMask(
-            Vector3[] cellCorners,
-            int octant,
-            FaceSharedPredicate isFaceShared,
-            TileFace forcedSharedFaces,
-            out TileFace mask,
-            out int visibleExteriorFaces)
+        private static bool TouchesCarvedFace(TileCellContext context, Vector3[] corners, int octant)
         {
-            mask = TileFace.None;
-            visibleExteriorFaces = 0;
-            if (cellCorners == null || cellCorners.Length != 8 || octant < 0 || octant >= 8)
-            {
-                return false;
-            }
+            if (context == null) return false;
 
             var uvw = OctantUVW[octant];
-            AppendAxisMask(cellCorners, isFaceShared, forcedSharedFaces, 0, uvw.x > 0.5f, ref mask, ref visibleExteriorFaces);
-            AppendAxisMask(cellCorners, isFaceShared, forcedSharedFaces, 1, uvw.y > 0.5f, ref mask, ref visibleExteriorFaces);
-            AppendAxisMask(cellCorners, isFaceShared, forcedSharedFaces, 2, uvw.z > 0.5f, ref mask, ref visibleExteriorFaces);
-
-            return visibleExteriorFaces > 0 && mask != TileFace.None;
+            return context.IsCarvedFace(corners, ExteriorFaceIndex[0, uvw.x > 0.5f ? 1 : 0]) ||
+                context.IsCarvedFace(corners, ExteriorFaceIndex[1, uvw.y > 0.5f ? 1 : 0]) ||
+                context.IsCarvedFace(corners, ExteriorFaceIndex[2, uvw.z > 0.5f ? 1 : 0]);
         }
 
-        private static void AppendAxisMask(
-            Vector3[] cellCorners,
-            FaceSharedPredicate isFaceShared,
-            TileFace forcedSharedFaces,
-            int axis,
-            bool positiveOctantSide,
-            ref TileFace mask,
-            ref int visibleExteriorFaces)
+        private static TileSelection SelectSurfaceRole(BuildingTileCatalog catalog, TileFace exterior)
         {
-            var interiorFace = Faces6[ExteriorFaceIndex[axis, positiveOctantSide ? 0 : 1]];
-            var exteriorFaceIndex = ExteriorFaceIndex[axis, positiveOctantSide ? 1 : 0];
-            var exteriorFace = Faces6[exteriorFaceIndex];
-            mask |= interiorFace;
-
-            var shared = (forcedSharedFaces & exteriorFace) != 0
-                || (isFaceShared != null && isFaceShared(cellCorners, exteriorFaceIndex));
-            if (shared)
+            if (surfaceSelectionCache.TryGetValue(exterior, out var cached))
             {
-                return;
+                return cached;
             }
 
-            mask |= exteriorFace;
-            visibleExteriorFaces++;
-        }
-
-        private static TileFace SingleFace(TileFace mask)
-        {
-            for (var index = 0; index < Faces6.Length; index++)
+            var best = default(TileSelection);
+            var bestScore = float.NegativeInfinity;
+            var faceCount = CountOpenFaces(exterior);
+            foreach (var prefab in catalog.Prefabs)
             {
-                var face = Faces6[index];
-                if ((mask & face) != 0)
+                if (prefab == null || !prefab.TryGetComponent<BuildingTileDefinition>(out var definition) || definition.Legacy ||
+                    definition.Layer != TileLayer.Cube || definition.PlacementInsideCornerCap ||
+                    definition.PlacementVertexMask != 0 || definition.PlacementRadialCapValence != 0)
                 {
-                    return face;
+                    continue;
+                }
+
+                var metrics = GetPrefabReferenceMetrics(prefab, 0);
+                if (!metrics.HasBounds || (ThinAxisCount(metrics.Bounds) == 1) != (faceCount == 1))
+                {
+                    continue;
+                }
+
+                var faces = definition.PlacementSurfaceFaces;
+                var authored = faces != TileFace.None;
+                if (!authored)
+                {
+                    for (var face = 0; face < Faces6.Length; face++)
+                    {
+                        if (metrics.SignedFaceSurfaceAreas[face] >= 0.5f) faces |= Faces6[face];
+                    }
+                }
+                if (faces != exterior)
+                {
+                    continue;
+                }
+
+                var score = authored ? 1000f : 0f;
+                if ((metrics.TouchFaces & exterior) == exterior) score += 10f;
+                for (var face = 0; face < Faces6.Length; face++)
+                {
+                    if ((exterior & Faces6[face]) != 0) score += metrics.SignedFaceSurfaceAreas[face];
+                }
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = new TileSelection { Prefab = prefab, SurfaceFaces = exterior };
                 }
             }
 
-            return TileFace.None;
-        }
-
-        private static TileFace ForcedSharedFacesForPlacedCell(CellRecord record)
-        {
-            if (!record.HasPrimarySurfaceNormal || record.PrimarySurfaceNormal.sqrMagnitude < 0.000001f)
+            if (best.Prefab == null)
             {
-                return TileFace.None;
+                Debug.LogWarning("Building tile catalog has no tile for exposed surfaces " + exterior + ".");
             }
-
-            // The primary normal points away from the surface the player clicked.
-            // The opposite cell face is pressed against that surface and must be treated as connected.
-            return TryGetCellFaceFromNormal(record.WorldCorners, -record.PrimarySurfaceNormal, out var contactFace)
-                ? contactFace
-                : TileFace.None;
-        }
-
-        private static bool TryGetCellFaceFromNormal(Vector3[] cellCorners, Vector3 worldNormal, out TileFace face)
-        {
-            face = TileFace.None;
-            if (cellCorners == null || cellCorners.Length != 8 || worldNormal.sqrMagnitude < 0.000001f)
-            {
-                return false;
-            }
-
-            var normalized = worldNormal.normalized;
-            var bestDot = -2f;
-            for (var faceIndex = 0; faceIndex < Faces6.Length; faceIndex++)
-            {
-                var dot = Vector3.Dot(CellFaceNormal(cellCorners, faceIndex), normalized);
-                if (dot > bestDot)
-                {
-                    bestDot = dot;
-                    face = Faces6[faceIndex];
-                }
-            }
-
-            return face != TileFace.None && bestDot > 0.35f;
+            surfaceSelectionCache[exterior] = best;
+            return best;
         }
 
         private static bool TryGetVertexOccupancyMask(Vector3[] cellCorners, int octant, out TileFace mask, out int occupancyQuadrants)
@@ -2096,6 +2316,19 @@ namespace PillarsAbove.BuildingTiles
             return found ? value : int.MaxValue;
         }
 
+        private static void SpawnPlanarOctant(
+            Transform container, Vector3[] corners, BuildingTileCatalog catalog, TileFace exterior,
+            Material material, string name)
+        {
+            foreach (var face in Faces6)
+            {
+                if ((exterior & face) != 0)
+                {
+                    SpawnOctantTile(container, corners, SelectSurfaceRole(catalog, face), material, name + " " + face);
+                }
+            }
+        }
+
         private static void SpawnOctantTile(Transform container, Vector3[] worldOctantCorners, TileSelection selection, Material material, string name)
         {
             if (selection.Prefab == null)
@@ -2116,10 +2349,16 @@ namespace PillarsAbove.BuildingTiles
                 localCorners[i] = container.InverseTransformPoint(worldOctantCorners[i]);
             }
             var sourceBounds = SelectionSourceBounds(selection);
-            if (!FitAuthoredTileToCell(instance, localCorners, sourceBounds, selection.Rotation))
+            if (selection.SurfaceFaces != TileFace.None ||
+                !FitAuthoredTileToCell(instance, localCorners, sourceBounds, selection.Rotation))
             {
-                DeformToCell(instance, localCorners, sourceBounds, selection.Rotation);
+                DeformToCell(instance, localCorners, sourceBounds, selection.Rotation, selection.SurfaceFaces);
             }
+            ConfigureOctantRenderers(instance, material);
+        }
+
+        private static void ConfigureOctantRenderers(GameObject instance, Material material)
+        {
             DisableVisualColliders(instance);
 
             if (material != null)
@@ -2127,8 +2366,11 @@ namespace PillarsAbove.BuildingTiles
                 foreach (var renderer in instance.GetComponentsInChildren<MeshRenderer>(true))
                 {
                     ApplyMaterialToAllSlots(renderer, material);
-                    renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                    renderer.receiveShadows = false;
+                    var isPillar = material.shader.name == "PillarsAbove/StratifiedPillar";
+                    renderer.shadowCastingMode = isPillar
+                        ? UnityEngine.Rendering.ShadowCastingMode.Off
+                        : UnityEngine.Rendering.ShadowCastingMode.On;
+                    renderer.receiveShadows = !isPillar;
                 }
             }
             else
@@ -2383,23 +2625,47 @@ namespace PillarsAbove.BuildingTiles
             return result;
         }
 
-        private static string FaceKey(Vector3[] corners, int faceIndex)
+        private readonly struct CellFaceKey : System.IEquatable<CellFaceKey>
         {
-            var idx = FaceCornerIndices[faceIndex];
-            var parts = new string[4];
-            for (var i = 0; i < 4; i++)
+            private readonly Vector3Int a;
+            private readonly Vector3Int b;
+            private readonly Vector3Int c;
+            private readonly Vector3Int d;
+
+            public CellFaceKey(Vector3Int a, Vector3Int b, Vector3Int c, Vector3Int d)
             {
-                var p = corners[idx[i]];
-                parts[i] = p.x.ToString("F3") + "," + p.y.ToString("F3") + "," + p.z.ToString("F3");
+                Order(ref a, ref b);
+                Order(ref c, ref d);
+                Order(ref a, ref c);
+                Order(ref b, ref d);
+                Order(ref b, ref c);
+                this.a = a;
+                this.b = b;
+                this.c = c;
+                this.d = d;
             }
-            System.Array.Sort(parts);
-            return parts[0] + "|" + parts[1] + "|" + parts[2] + "|" + parts[3];
+
+            public bool Equals(CellFaceKey other) => a == other.a && b == other.b && c == other.c && d == other.d;
+            public override bool Equals(object obj) => obj is CellFaceKey other && Equals(other);
+            public override int GetHashCode() => System.HashCode.Combine(a, b, c, d);
+
+            private static void Order(ref Vector3Int a, ref Vector3Int b)
+            {
+                if (a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z))))
+                {
+                    (a, b) = (b, a);
+                }
+            }
         }
 
-        private static string VertexKey(Vector3 point)
+        private static CellFaceKey FaceKey(Vector3[] corners, int faceIndex)
         {
-            return point.x.ToString("F3") + "," + point.y.ToString("F3") + "," + point.z.ToString("F3");
+            var indices = FaceCornerIndices[faceIndex];
+            return new CellFaceKey(VertexKey(corners[indices[0]]), VertexKey(corners[indices[1]]),
+                VertexKey(corners[indices[2]]), VertexKey(corners[indices[3]]));
         }
+
+        private static Vector3Int VertexKey(Vector3 point) => Vector3Int.RoundToInt(point * 1000f);
 
         private static Vector3 CellAxis(Vector3[] corners, int axis)
         {
@@ -2433,7 +2699,17 @@ namespace PillarsAbove.BuildingTiles
             return new Bounds(Vector3.zero, Vector3.one * 2f);
         }
 
-        private static void DeformToCell(GameObject instance, Vector3[] localCorners, Bounds sourceBounds, int sourceRotation)
+        private static Vector3 SurfaceCoordinates(Vector3 point, Bounds bounds, TileFace faces)
+        {
+            var min = bounds.min;
+            var size = bounds.size;
+            return new Vector3(
+                faces == TileFace.PositiveX ? 1f : size.x > 1e-6f ? Mathf.Clamp01((point.x - min.x) / size.x) : 0f,
+                faces == TileFace.PositiveY ? 1f : size.y > 1e-6f ? Mathf.Clamp01((point.y - min.y) / size.y) : 0f,
+                faces == TileFace.PositiveZ ? 1f : size.z > 1e-6f ? Mathf.Clamp01((point.z - min.z) / size.z) : 0f);
+        }
+
+        private static void DeformToCell(GameObject instance, Vector3[] localCorners, Bounds sourceBounds, int sourceRotation, TileFace surfaceFaces)
         {
             var filters = instance.GetComponentsInChildren<MeshFilter>(true);
             if (filters.Length == 0)
@@ -2451,12 +2727,6 @@ namespace PillarsAbove.BuildingTiles
             var rootToLocal = instance.transform.worldToLocalMatrix;
             var referenceRotation = SourceRotation(sourceRotation);
 
-            var min = sourceBounds.min;
-            var inv = new Vector3(
-                sourceBounds.size.x > 1e-6f ? 1f / sourceBounds.size.x : 0f,
-                sourceBounds.size.y > 1e-6f ? 1f / sourceBounds.size.y : 0f,
-                sourceBounds.size.z > 1e-6f ? 1f / sourceBounds.size.z : 0f);
-
             for (var f = 0; f < filters.Length; f++)
             {
                 var filter = filters[f];
@@ -2472,14 +2742,12 @@ namespace PillarsAbove.BuildingTiles
                 for (var v = 0; v < vertices.Length; v++)
                 {
                     var point = referenceRotation * matrix.MultiplyPoint3x4(vertices[v]);
-                    var u = Mathf.Clamp01((point.x - min.x) * inv.x);
-                    var vv = Mathf.Clamp01((point.y - min.y) * inv.y);
-                    var w = Mathf.Clamp01((point.z - min.z) * inv.z);
-                    deformed[v] = Trilinear(localCorners, u, vv, w);
+                    var uvw = SurfaceCoordinates(point, sourceBounds, surfaceFaces);
+                    deformed[v] = Trilinear(localCorners, uvw.x, uvw.y, uvw.z);
                 }
                 runtime.vertices = deformed;
                 var triangles = source.triangles;
-                if (DeformedWindingPointsInward(deformed, triangles, localCorners))
+                if (surfaceFaces != TileFace.None ? IsLeftHanded(localCorners) : DeformedWindingPointsInward(deformed, triangles, localCorners))
                 {
                     triangles = ReversedWinding(triangles);
                 }

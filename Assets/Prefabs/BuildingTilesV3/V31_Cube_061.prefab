@@ -52,6 +52,7 @@ MonoBehaviour:
   weight: 10
   allowQuarterTurns: 0
   legacy: 0
+  placementSurfaceFaces: 38
   meshSeams:
     vertexBindRadius: 0.035
     inferMissingFaces: 1

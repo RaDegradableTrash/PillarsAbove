@@ -3134,7 +3134,7 @@ GameObject:
   - component: {fileID: 8800100100100100102}
   - component: {fileID: 8800100100100100103}
   m_Layer: 0
-  m_Name: Pillars Above Engine
+  m_Name: Boolean Townscaper Grid
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
@@ -3164,7 +3164,7 @@ MonoBehaviour:
   m_GameObject: {fileID: 8800100100100100101}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 35504cb73ed34ae48af411b8d86b7f83, type: 3}
+  m_Script: {fileID: 11500000, guid: 0f83f3476937476d9bab624aa50b8b32, type: 3}
   m_Name:
   m_EditorClassIdentifier:
 --- !u!33 &8852704531547489558

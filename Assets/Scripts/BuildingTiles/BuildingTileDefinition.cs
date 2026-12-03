@@ -43,6 +43,16 @@ namespace PillarsAbove.BuildingTiles
         [SerializeField, Min(1)] private int weight = 10;
         [SerializeField] private bool allowQuarterTurns = true;
         [SerializeField] private bool legacy;
+        [SerializeField, HideInInspector] private TileFace placementSurfaceFaces;
+        [SerializeField, HideInInspector] private bool placementInsideCornerCap;
+        [SerializeField, HideInInspector] private int placementVertexMask;
+        [SerializeField, HideInInspector] private int placementRadialCapValence;
+        [SerializeField, HideInInspector] private int placementRadialVertexMask;
+        public TileFace PlacementSurfaceFaces => placementSurfaceFaces;
+        public bool PlacementInsideCornerCap => placementInsideCornerCap;
+        public int PlacementVertexMask => placementVertexMask;
+        public int PlacementRadialCapValence => placementRadialCapValence;
+        public int PlacementRadialVertexMask => placementRadialVertexMask;
         public bool Legacy => legacy;
         [SerializeField] private BuildingTileSeamSettings meshSeams = new BuildingTileSeamSettings();
 
@@ -138,6 +148,27 @@ namespace PillarsAbove.BuildingTiles
         }
 
 #if UNITY_EDITOR
+        public void SetPlacementSurfaceFaces(TileFace faces)
+        {
+            placementSurfaceFaces = faces;
+        }
+
+        public void SetPlacementInsideCornerCap(bool value)
+        {
+            placementInsideCornerCap = value;
+        }
+
+        public void SetPlacementVertexMask(int mask)
+        {
+            placementVertexMask = mask & 255;
+        }
+
+        public void SetPlacementRadialCap(int valence, int mask)
+        {
+            placementRadialCapValence = valence;
+            placementRadialVertexMask = valence == 0 ? 0 : mask & ((1 << (2 * valence)) - 1);
+        }
+
         public void Configure(TileLayer newLayer, TileFace openFaces, SealCorner sealCorners, int newWeight = 10, TileFace newRootIdentityOpenFacesOverride = TileFace.None, bool newAllowQuarterTurns = true)
         {
             layer = newLayer;
