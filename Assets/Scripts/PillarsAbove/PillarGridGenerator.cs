@@ -6684,9 +6684,9 @@ namespace PillarsAbove
             public Vector3[] PlacementCellCorners;
         }
 
-        internal Mesh BuildWaterQuadMesh(List<Quad> quads, string meshName)
+        internal Mesh BuildWaterQuadMesh(List<Quad> quads, string meshName, bool repeatAcrossOcean = true)
         {
-            var repeat = Mathf.Max(1, waterTileRepeat);
+            var repeat = repeatAcrossOcean ? Mathf.Max(1, waterTileRepeat) : 1;
             var startTile = -repeat / 2;
             var endTile = startTile + repeat - 1;
             var centralQuadCount = quads.Count;

@@ -31,10 +31,12 @@ namespace PillarsAbove
 
         private PillarGridGenerator pillarGrid;
         private Mesh waterMesh;
+        private Mesh floodedGroundMesh;
         private Material waterMaterial;
         private Material waterGridMaterial;
         private Material hoverGridMaterial;
         private GameObject waterSurface;
+        private GameObject floodedGround;
         private GameObject waterGridLines;
         private GameObject hoverGridLines;
         private Mesh waterGridMesh;
@@ -89,6 +91,12 @@ namespace PillarsAbove
                 waterSurface.SetActive(false);
                 PillarGridGenerator.DestroyRuntimeObject(waterSurface);
             }
+            if (floodedGround != null)
+            {
+                floodedGround.SetActive(false);
+                PillarGridGenerator.DestroyRuntimeObject(floodedGround);
+                floodedGround = null;
+            }
             if (waterGridLines != null)
             {
                 waterGridLines.SetActive(false);
@@ -105,6 +113,7 @@ namespace PillarsAbove
                 PillarGridGenerator.DestroyRuntimeObject(waterSprayTrigger);
             }
             PillarGridGenerator.DestroyRuntimeObject(waterMesh);
+            PillarGridGenerator.DestroyRuntimeObject(floodedGroundMesh);
             PillarGridGenerator.DestroyRuntimeObject(waterGridMesh);
             PillarGridGenerator.DestroyRuntimeObject(hoverGridMesh);
 
@@ -182,6 +191,24 @@ namespace PillarsAbove
             if (waterMaterial != null) waterMaterial.SetVector("_CitySurgeFront", front);
             if (boundPillarSurfaceMaterial != null && boundPillarSurfaceMaterial.HasProperty("_CitySurgeFront"))
                 boundPillarSurfaceMaterial.SetVector("_CitySurgeFront", front);
+
+            var flooded = height > 0.001f;
+            if (flooded && floodedGround == null)
+            {
+                // Continue the visual surface through flooded terraces while preserving shoreline picking.
+                floodedGroundMesh = pillarGrid.BuildWaterQuadMesh(pillarGrid.PillarQuads, "Flooded terraces", false);
+                var bounds = floodedGroundMesh.bounds;
+                bounds.Expand(Vector3.up * 16f);
+                floodedGroundMesh.bounds = bounds;
+                floodedGround = new GameObject("Flooded terrace water", typeof(MeshFilter), typeof(MeshRenderer));
+                floodedGround.transform.SetParent(pillarGrid.GetGeneratedRoot(), false);
+                floodedGround.GetComponent<MeshFilter>().sharedMesh = floodedGroundMesh;
+                var renderer = floodedGround.GetComponent<MeshRenderer>();
+                renderer.sharedMaterial = waterMaterial;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                renderer.receiveShadows = true;
+            }
+            if (floodedGround != null && floodedGround.activeSelf != flooded) floodedGround.SetActive(flooded);
         }
 
         public void RefreshHoverGridMaterial()
@@ -577,6 +604,7 @@ namespace PillarsAbove
                 PillarGridGenerator.DestroyRuntimeObject(waterSprayTrigger);
             }
             PillarGridGenerator.DestroyRuntimeObject(waterMesh);
+            PillarGridGenerator.DestroyRuntimeObject(floodedGroundMesh);
             PillarGridGenerator.DestroyRuntimeObject(waterGridMesh);
             PillarGridGenerator.DestroyRuntimeObject(hoverGridMesh);
             PillarGridGenerator.DestroyRuntimeObject(waterMaterial);

@@ -8,11 +8,15 @@ namespace PillarsAbove
         private static readonly Color RouteLive = new Color(0.65f, 1f, 0.69f, 0.94f);
         private static readonly Color RouteDark = new Color(0.98f, 0.49f, 0.38f, 0.86f);
         private static readonly Color TideThreat = new Color(0.95f, 0.75f, 0.36f, 0.92f);
+        private static readonly Color WaterProtection = new Color(0.37f, 0.83f, 1f, 0.96f);
 
         private readonly List<Vector3> forecastVertices = new List<Vector3>();
         private readonly List<Color> forecastColors = new List<Color>();
         private readonly List<int> forecastTriangles = new List<int>();
         private readonly HashSet<IslandCellAddress> drawnCells = new HashSet<IslandCellAddress>();
+        private readonly HashSet<IslandCellAddress> forecastRunnelProtection = new HashSet<IslandCellAddress>();
+        private int forecastExposedCells;
+        private int forecastReserves;
         private GameObject forecastObject;
         private Material forecastMaterial;
         private Mesh forecastMesh;
@@ -22,15 +26,8 @@ namespace PillarsAbove
         private string NextSurgeSide => round % 2 == 0 ? "West" : "East";
 
         private bool CanBeFlooded(Block block, float waterLevel) =>
-            block.Role != Role.Heart && block.Role != Role.Refuge && !block.Closed && block.Center.y <= waterLevel;
-
-        private int CountExposedCells(float waterLevel)
-        {
-            var count = 0;
-            foreach (var block in blocks.Values)
-                if (CanBeFlooded(block, waterLevel)) count++;
-            return count;
-        }
+            block.Role != Role.Heart && block.Role != Role.Refuge && block.Role != Role.Runnel &&
+            !block.Closed && block.Center.y <= waterLevel;
 
         private void ToggleForecast()
         {
@@ -40,6 +37,20 @@ namespace PillarsAbove
 
         private void RefreshForecast()
         {
+            var tide = season == Season.Surge ? highestWater : NextSurgeLevel;
+            var direction = (season == Season.Surge ? round % 2 == 1 : round % 2 == 0) ? 1f : -1f;
+            var endOfSurge = SurgeFrontAt(StormSteps);
+            forecastRunnelProtection.Clear();
+            if (season == Season.Build)
+            {
+                forecastExposedCells = 0;
+                foreach (var block in blocks.Values)
+                    if (CanBeFlooded(block, tide) && SurgePosition(block, direction) <= endOfSurge)
+                        forecastExposedCells++;
+                forecastReserves = ForecastWaterReserves(tide);
+                ProtectDownstreamCells(tide, direction, endOfSurge, forecastRunnelProtection, false);
+            }
+
             if (!showingNetwork)
             {
                 if (forecastObject != null) forecastObject.SetActive(false);
@@ -71,7 +82,6 @@ namespace PillarsAbove
             forecastTriangles.Clear();
             drawnCells.Clear();
             var localFromWorld = transform.worldToLocalMatrix;
-            var tide = season == Season.Surge ? highestWater : NextSurgeLevel;
             foreach (var entry in blocks)
             {
                 drawnCells.Add(entry.Key);
@@ -91,10 +101,14 @@ namespace PillarsAbove
                     else DrawRoute(point, destination, live ? RouteLive : RouteDark, 0.045f);
                 }
 
-                if (CanBeFlooded(block, tide))
+                var protectedCell = season == Season.Surge
+                    ? shelteredBlocks.Contains(entry.Key) : forecastRunnelProtection.Contains(entry.Key);
+                var exposed = CanBeFlooded(block, tide) && SurgePosition(block, direction) <= endOfSurge;
+                if (protectedCell || block.Role == Role.Runnel || exposed)
                 {
-                    DrawRoute(point - Vector3.right * 0.17f, point + Vector3.right * 0.17f, TideThreat, 0.043f);
-                    DrawRoute(point - Vector3.forward * 0.17f, point + Vector3.forward * 0.17f, TideThreat, 0.043f);
+                    var color = protectedCell || block.Role == Role.Runnel ? WaterProtection : TideThreat;
+                    DrawRoute(point - Vector3.right * 0.17f, point + Vector3.right * 0.17f, color, 0.043f);
+                    DrawRoute(point - Vector3.forward * 0.17f, point + Vector3.forward * 0.17f, color, 0.043f);
                 }
             }
 

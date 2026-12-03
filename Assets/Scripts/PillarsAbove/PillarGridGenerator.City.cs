@@ -30,6 +30,11 @@ namespace PillarsAbove
     {
         private MushroomCitySession mushroomCity;
 
+        internal void SetMushroomSurgeFront(float position, float direction, float height)
+        {
+            if (waterGenerator != null) waterGenerator.SetCitySurgeFront(position, direction, height);
+        }
+
         internal IslandCellAddress GetSummitCell()
         {
             var highest = 0;

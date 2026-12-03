@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using PillarsAbove;
@@ -75,19 +76,68 @@ public static class MushroomCityPlayAudit
             Set("selected", 1);
             var safeHome = Place(rootIndex, band + 3, out var safeKey);
             Assert(safeHome != null, "Unable to build a connected home.");
+            Set("selected", 6);
+            Assert(Place(rootIndex, band + 4, out _) != null, "Could not build a connected rain coral.");
             var low = grid.Quads.First(q => !grid.PillarQuads.Contains(q) &&
                 Mathf.Abs(grid.MapWaterVertex(q.Centroid).x) < grid.PillarRadius + 2f);
             var lowIndex = grid.Quads.IndexOf(low);
             var waterBand = Enumerable.Range(0,grid.EditorTestVerticalBandCount).First(index =>
                 grid.EditorTestTryBuildUnifiedCellCorners(lowIndex,0,0,index,out var corners) && corners[0].y >= grid.WaterHeight);
+            Set("selected", 1);
             Assert(Place(lowIndex,waterBand,out var lowKey) != null, "Could not place vulnerable house.");
+            var neighbors = new List<IslandCellAddress>();
+            var neighborMethod = typeof(PillarGridGenerator).GetMethod("CollectMushroomNeighbors", Members);
+            var pair = (Runnel: -1, Home: -1);
+            foreach (var quad in grid.Quads)
+            {
+                var x = grid.MapWaterVertex(quad.Centroid).x - grid.transform.position.x;
+                if (grid.PillarQuads.Contains(quad) || quad.Id == low.Id || Mathf.Abs(x) >= grid.PillarRadius) continue;
+                neighborMethod.Invoke(grid, new object[] { new IslandCellAddress(quad.Id, 0, 0, waterBand), neighbors });
+                var landward = neighbors.FirstOrDefault(address => address.Band == waterBand && grid.Quads.Any(other =>
+                    other.Id == address.QuadId && other.Id != low.Id && !grid.PillarQuads.Contains(other) &&
+                    grid.MapWaterVertex(other.Centroid).x - grid.transform.position.x > x + 0.2f));
+                if (landward.Band != waterBand) continue;
+                pair = (grid.Quads.IndexOf(quad), grid.Quads.FindIndex(other => other.Id == landward.QuadId));
+                break;
+            }
+            Assert(pair.Runnel >= 0 && pair.Home >= 0, "Could not find adjacent low shore cells for a runnel.");
+            Assert(Place(pair.Home, waterBand, out var protectedKey) != null, "Could not build the home behind the runnel.");
+            Set("selected", 5);
+            Assert(Place(pair.Runnel, waterBand, out _) != null, "Could not build a runnel.");
+
+            var protectedAddress = new IslandCellAddress(grid.Quads[pair.Home].Id, 0, 0, waterBand);
+            var forecastProtection = (HashSet<IslandCellAddress>)Read("forecastRunnelProtection");
+            Assert(forecastProtection.SetEquals(new[] { protectedAddress }) && (int)Read("forecastReserves") == 5 &&
+                (int)Read("forecastExposedCells") == 2,
+                "The forecast should count both exposed houses and mark the downstream one as covered independently of reserves.");
+            Set("round", 1);
+            Call("RefreshForecast");
+            Assert(!forecastProtection.Contains(protectedAddress),
+                "The same runnel should not protect that home when the forecast reverses.");
+            Set("round", 0);
+            Call("RefreshForecast");
+
             Call("BeginSurge");
+            Assert((int)Read("surgeWater") == 5, "The connected elevated coral should add two reserves to the cistern's three.");
+            Set("surgeHeight", 0.4f);
+            Call("UpdateSurgeSurface");
+            var floodedTerraces = grid.transform.Find("Generated Boolean Grid Surfaces/Flooded terrace water");
+            Assert(floodedTerraces != null && floodedTerraces.gameObject.activeSelf &&
+                floodedTerraces.GetComponent<MeshFilter>().sharedMesh.vertexCount == grid.PillarQuads.Count * 4 &&
+                !floodedTerraces.TryGetComponent<Collider>(out _),
+                "Storm water must cover the whole terrace footprint while preserving the picking colliders.");
+            var surgeMaterial = floodedTerraces.GetComponent<MeshRenderer>().sharedMaterial;
+            Assert(Mathf.Approximately(surgeMaterial.GetVector("_CitySurgeFront").z, (float)Read("surgeHeight")),
+                "The ocean shader must use the current visible surge height.");
             for (var step = 0; step < 8; step++) Call("AdvanceSurge");
             Assert(((IDictionary)Read("ruins")).Count == 1, "Expected the unconnected low home to become a ruin.");
             Assert(Read("season").ToString() == "Recover", "Surge did not change to recovery.");
             Assert((int)Read("displaced") == 2, "Flooded homes must displace their residents.");
             Assert(Object.FindObjectsByType<GeneratedPlacedCellSurface>().Any(item => item.PlacementKey == safeKey),
                 "High connected home did not survive the surge.");
+            Assert((int)Read("divertedCells") == 1 && (int)Read("surgeWater") == 5 &&
+                Object.FindObjectsByType<GeneratedPlacedCellSurface>().Any(item => item.PlacementKey == protectedKey),
+                "The low, disconnected home behind a runnel should survive without using any connected reserves.");
 
             var spores = (int)Read("spores");
             Assert(Place(lowIndex,waterBand,out var rebuilt) != null && rebuilt == lowKey, "Could not rebuild the ruin.");
@@ -96,6 +146,8 @@ public static class MushroomCityPlayAudit
             var seeded = grid.IslandSeed;
             grid.RegenerateIsland(seeded + 1, grid.IslandSettings);
             Assert(((IDictionary)Read("blocks")).Count == 1 && ((IDictionary)Read("ruins")).Count == 0, "Regeneration did not reset the colony.");
+            Assert(!floodedTerraces.gameObject.activeSelf && surgeMaterial.GetVector("_CitySurgeFront").z == 0f,
+                "Regeneration must clear the visible surge and disable flooded terrace water.");
             Set("spores", 90);
             Call("StartCanopy");
             var plan = (ICollection)Read("canopy");
@@ -117,7 +169,7 @@ public static class MushroomCityPlayAudit
                 item.sharedMaterial.shader.name == "PillarsAbove/MushroomTissue" &&
                 item.sharedMaterial.mainTexture != null),
                 "The stalk and cap must both retain their atlas materials after batching.");
-            Debug.Log($"Mushroom city play passed. Construction, isolation, surge, recovery, reset, UV art and {volume} grown canopy cells verified.");
+            Debug.Log($"Mushroom city play passed. Construction, isolation, surge, runnels, rain coral, recovery, reset, UV art and {volume} grown canopy cells verified.");
             Finish(0);
 
             GameObject Place(int quad, int level, out string key) =>

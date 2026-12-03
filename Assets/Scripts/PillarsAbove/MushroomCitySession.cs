@@ -7,7 +7,7 @@ namespace PillarsAbove
     [RequireComponent(typeof(PillarGridGenerator))]
     public sealed partial class MushroomCitySession : MonoBehaviour
     {
-        private enum Role { Heart, Link, Home, Cistern, Refuge, SporePod, Tissue }
+        private enum Role { Heart, Link, Home, Cistern, Refuge, SporePod, Tissue, Runnel, RainCoral }
         private enum Season { Build, Surge, Recover }
         private const int CanopyStemHeight = 5;
         private const int CanopyRadius = 3;
@@ -23,26 +23,33 @@ namespace PillarsAbove
 
         private const int StormSteps = 8;
         private const float SurgeStepSeconds = 1.25f;
-        private static readonly Role[] Tools = { Role.Link, Role.Home, Role.Cistern, Role.Refuge, Role.SporePod };
-        private static readonly string[] ToolNames = { "Hypha", "Home", "Cistern", "Refuge", "Spore pod" };
+        private static readonly Role[] Tools =
+            { Role.Link, Role.Home, Role.Cistern, Role.Refuge, Role.SporePod, Role.Runnel, Role.RainCoral };
+        private static readonly string[] ToolNames =
+            { "Hypha", "Home", "Cistern", "Refuge", "Spore pod", "Runnel", "Rain coral" };
         private static readonly string[] ToolHints =
         {
             "Connect structures to the heart. Alt+click a hypha to isolate a route.",
             "Houses two settlers while connected. Build above the surge line.",
             "Adds three water reserves for connected blocks during a surge.",
             "Shelters four displaced settlers while connected.",
-            "Produces spores during calm and lets connected ruins regrow."
+            "Produces spores during calm and lets connected ruins regrow.",
+            "Place in front of a low block. Shunts the surge around one neighboring block per storm.",
+            "An elevated, connected coral adds two water reserves before the surge."
         };
-        private static readonly int[] Costs = { 1, 3, 3, 4, 2 };
+        private static readonly int[] Costs = { 1, 3, 3, 4, 2, 2, 3 };
 
         private readonly Dictionary<IslandCellAddress, Block> blocks = new Dictionary<IslandCellAddress, Block>();
         private readonly Dictionary<IslandCellAddress, Block> ruins = new Dictionary<IslandCellAddress, Block>();
         private readonly HashSet<IslandCellAddress> connected = new HashSet<IslandCellAddress>();
         private readonly HashSet<IslandCellAddress> shelteredBlocks = new HashSet<IslandCellAddress>();
+        private readonly HashSet<IslandCellAddress> spentRunnels = new HashSet<IslandCellAddress>();
+        private readonly int[] connectedRoleCounts = new int[(int)Role.RainCoral + 1];
         private readonly Queue<IslandCellAddress> frontier = new Queue<IslandCellAddress>();
         private readonly Queue<IslandCellAddress> canopy = new Queue<IslandCellAddress>();
         private readonly List<IslandCellAddress> neighbors = new List<IslandCellAddress>(6);
         private readonly List<IslandCellAddress> work = new List<IslandCellAddress>();
+        private readonly List<IslandCellAddress> runnels = new List<IslandCellAddress>();
         private readonly Dictionary<Role, GameObject> roleModels = new Dictionary<Role, GameObject>();
         private Material roleMaterial;
         private Material capMaterial;
@@ -50,7 +57,6 @@ namespace PillarsAbove
         private int canopyBand;
         private PillarGridGenerator grid;
         private MushroomBlockEffects effects;
-        private WaterGridGenerator water;
         private float surgeHeight;
         private float surgeFront;
         private bool regrowing;
@@ -65,6 +71,7 @@ namespace PillarsAbove
         private int round;
         private int stormStep;
         private int surgeWater;
+        private int divertedCells;
         private int shelteredSettlers;
         private float untilTick;
         private float highestWater;
@@ -73,7 +80,15 @@ namespace PillarsAbove
         private string status;
 
         private Rect StatusRect => new Rect(16f, 16f, 314f, 222f);
-        private Rect ToolsRect => new Rect(16f, Mathf.Max(244f, Screen.height - 119f), Mathf.Min(570f, Screen.width - 32f), 103f);
+        private Rect ToolsRect
+        {
+            get
+            {
+                var height = Screen.width < 700 ? 134f : 103f;
+                return new Rect(16f, Mathf.Max(244f, Screen.height - height - 16f),
+                    Mathf.Min(692f, Screen.width - 32f), height);
+            }
+        }
         internal bool BlocksPointerAt(Vector2 position) => StatusRect.Contains(position) || ToolsRect.Contains(position);
 
         private void Awake()
@@ -109,6 +124,7 @@ namespace PillarsAbove
             effects.Clear();
             connected.Clear();
             shelteredBlocks.Clear();
+            spentRunnels.Clear();
             canopy.Clear();
             canopyStarted = false;
             untilGrowth = 0f;
@@ -117,8 +133,11 @@ namespace PillarsAbove
             displaced = 0;
             stormStep = 0;
             surgeWater = 0;
+            divertedCells = 0;
             shelteredSettlers = 0;
             highestWater = 0f;
+            surgeHeight = 0f;
+            grid.SetMushroomSurgeFront(0f, 1f, 0f);
             season = Season.Build;
             untilTick = 2f;
             status = "Build out from the hilltop heart. Connect a home before the surge.";
@@ -201,11 +220,12 @@ namespace PillarsAbove
                 ruins[address] = new Block { Role = block.Role, Center = block.Center };
             displaced += block.Residents;
             blocks.Remove(address);
+            shelteredBlocks.Remove(address);
             if (block.Visual != null) PillarGridGenerator.DestroyRuntimeObject(block.Visual);
             RefreshRoleArt(address);
             effects.Burst(block.Center, floodRemoval ? new Color(0.37f, 0.69f, 0.88f) : RoleColor(block.Role),
                 floodRemoval ? MushroomBlockEffects.Change.Broke : MushroomBlockEffects.Change.Removed);
-            Reconnect();
+            if (!floodRemoval) Reconnect();
         }
 
         internal bool TryToggleRoute(GeneratedPlacedCellSurface surface)
@@ -302,9 +322,11 @@ namespace PillarsAbove
             highestWater = NextSurgeLevel;
             round++;
             stormStep = 0;
-            surgeWater = CountConnected(Role.Cistern) * 3;
+            surgeWater = ForecastWaterReserves(highestWater);
+            divertedCells = 0;
             shelteredSettlers = 0;
             shelteredBlocks.Clear();
+            spentRunnels.Clear();
             season = Season.Surge;
             untilTick = SurgeStepSeconds;
             surgeFront = -grid.PillarRadius * 1.6f;
@@ -317,35 +339,114 @@ namespace PillarsAbove
             stormStep++;
             var direction = round % 2 == 1 ? 1f : -1f;
             var front = SurgeFrontAt(stormStep);
+            ProtectDownstreamCells(highestWater, direction, front, shelteredBlocks, true);
             work.Clear();
             foreach (var entry in blocks)
             {
                 var block = entry.Value;
                 if (!CanBeFlooded(block, highestWater) || shelteredBlocks.Contains(entry.Key) ||
-                    (block.Center.x - grid.transform.position.x) * direction > front) continue;
-                if (surgeWater > 0 && connected.Contains(entry.Key))
-                {
-                    shelteredBlocks.Add(entry.Key);
-                    surgeWater--;
-                    continue;
-                }
+                    SurgePosition(block, direction) > front) continue;
                 work.Add(entry.Key);
             }
+            work.Sort((left, right) => CompareAlongSurge(left, right, direction));
+            var lost = 0;
             floodRemoval = true;
-            foreach (var address in work) grid.DestroyMushroomCell(address);
-            floodRemoval = false;
-
-            if (stormStep < StormSteps)
+            try
             {
-                status = work.Count == 0 ? $"Surge front {stormStep}/{StormSteps}." : $"Surge front {stormStep}/{StormSteps}. {work.Count} low blocks lost.";
+                foreach (var address in work)
+                {
+                    if (surgeWater > 0 && connected.Contains(address))
+                    {
+                        shelteredBlocks.Add(address);
+                        surgeWater--;
+                        continue;
+                    }
+                    grid.DestroyMushroomCell(address);
+                    lost++;
+                }
+            }
+            finally
+            {
+                floodRemoval = false;
+            }
+
+            var finished = stormStep >= StormSteps;
+            if (finished) season = Season.Recover;
+            if (lost > 0) Reconnect();
+            else RefreshForecast();
+            if (!finished)
+            {
+                status = lost == 0 ? $"Surge front {stormStep}/{StormSteps}." : $"Surge front {stormStep}/{StormSteps}. {lost} low blocks lost.";
                 return;
             }
 
             shelteredSettlers = Mathf.Min(displaced, CountConnected(Role.Refuge) * 4);
             var unsheltered = displaced - shelteredSettlers;
-            season = Season.Recover;
-            RefreshForecast();
             status = $"Water receded. {shelteredSettlers} sheltered, {unsheltered} camps outside. Reconnect and regrow.";
+        }
+
+        private int ForecastWaterReserves(float waterLevel)
+        {
+            var reserves = 0;
+            foreach (var address in connected)
+            {
+                var block = blocks[address];
+                if (block.Role == Role.Cistern) reserves += 3;
+                if (block.Role == Role.RainCoral && block.Center.y > waterLevel) reserves += 2;
+            }
+            return reserves;
+        }
+
+        private float SurgePosition(Block block, float direction) =>
+            (block.Center.x - grid.transform.position.x) * direction;
+
+        private int CompareAlongSurge(IslandCellAddress left, IslandCellAddress right, float direction)
+        {
+            var order = SurgePosition(blocks[left], direction).CompareTo(SurgePosition(blocks[right], direction));
+            if (order != 0) return order;
+            order = left.QuadId.CompareTo(right.QuadId);
+            if (order != 0) return order;
+            order = left.TileX.CompareTo(right.TileX);
+            if (order != 0) return order;
+            order = left.TileZ.CompareTo(right.TileZ);
+            return order != 0 ? order : left.Band.CompareTo(right.Band);
+        }
+
+        private void ProtectDownstreamCells(float tide, float direction, float front,
+            HashSet<IslandCellAddress> protectedCells, bool live)
+        {
+            runnels.Clear();
+            foreach (var entry in blocks)
+            {
+                var block = entry.Value;
+                if (block.Role == Role.Runnel && block.Center.y <= tide && SurgePosition(block, direction) <= front &&
+                    (!live || !spentRunnels.Contains(entry.Key)))
+                    runnels.Add(entry.Key);
+            }
+            runnels.Sort((left, right) => CompareAlongSurge(left, right, direction));
+            var endOfSurge = SurgeFrontAt(StormSteps);
+            foreach (var address in runnels)
+            {
+                var runnel = blocks[address];
+                var runnelPosition = SurgePosition(runnel, direction);
+                grid.CollectMushroomNeighbors(address, neighbors);
+                IslandCellAddress? target = null;
+                foreach (var adjacent in neighbors)
+                {
+                    if (adjacent.Band != address.Band || protectedCells.Contains(adjacent) ||
+                        !blocks.TryGetValue(adjacent, out var neighbor) || !CanBeFlooded(neighbor, tide)) continue;
+                    var position = SurgePosition(neighbor, direction);
+                    if (position <= runnelPosition || position > endOfSurge ||
+                        (target.HasValue && CompareAlongSurge(adjacent, target.Value, direction) >= 0)) continue;
+                    target = adjacent;
+                }
+                if (!target.HasValue) continue;
+                protectedCells.Add(target.Value);
+                if (!live) continue;
+                spentRunnels.Add(address);
+                divertedCells++;
+                effects.Burst(runnel.Center, RoleColor(Role.Runnel), MushroomBlockEffects.Change.Broke);
+            }
         }
 
         private float SurgeFrontAt(float step) =>
@@ -353,7 +454,6 @@ namespace PillarsAbove
 
         private void UpdateSurgeSurface()
         {
-            if (water == null) return;
             var active = season == Season.Surge;
             if (!active && surgeHeight <= 0f) return;
 
@@ -361,7 +461,7 @@ namespace PillarsAbove
             if (active) surgeFront = SurgeFrontAt(stormStep + 1f - Mathf.Clamp01(untilTick / SurgeStepSeconds));
             surgeHeight = Mathf.MoveTowards(surgeHeight, active ? highestWater - grid.WaterHeight : 0f,
                 Time.deltaTime * 3.2f);
-            water.SetCitySurgeFront(surgeFront + grid.transform.position.x * direction, direction, surgeHeight);
+            grid.SetMushroomSurgeFront(surgeFront + grid.transform.position.x * direction, direction, surgeHeight);
         }
 
         private void Regrow()
@@ -387,11 +487,13 @@ namespace PillarsAbove
         private void Reconnect()
         {
             connected.Clear();
+            System.Array.Clear(connectedRoleCounts, 0, connectedRoleCounts.Length);
             frontier.Clear();
             foreach (var entry in blocks)
             {
                 if (entry.Value.Role != Role.Heart) continue;
                 connected.Add(entry.Key);
+                connectedRoleCounts[(int)Role.Heart]++;
                 frontier.Enqueue(entry.Key);
             }
             while (frontier.Count > 0)
@@ -400,6 +502,7 @@ namespace PillarsAbove
                 foreach (var neighbor in neighbors)
                 {
                     if (!blocks.TryGetValue(neighbor, out var block) || block.Closed || !connected.Add(neighbor)) continue;
+                    connectedRoleCounts[(int)block.Role]++;
                     frontier.Enqueue(neighbor);
                 }
             }
@@ -407,15 +510,7 @@ namespace PillarsAbove
             RefreshForecast();
         }
 
-        private int CountConnected(Role role)
-        {
-            var count = 0;
-            foreach (var address in connected)
-            {
-                if (blocks[address].Role == role) count++;
-            }
-            return count;
-        }
+        private int CountConnected(Role role) => connectedRoleCounts[(int)role];
 
         private void LoadRoleArt()
         {
@@ -515,6 +610,8 @@ namespace PillarsAbove
                 case Role.Refuge: return new Color(0.70f, 0.68f, 0.92f);
                 case Role.SporePod: return new Color(1f, 0.82f, 0.45f);
                 case Role.Tissue: return new Color(0.91f, 0.66f, 0.42f);
+                case Role.Runnel: return new Color(0.43f, 0.79f, 0.67f);
+                case Role.RainCoral: return new Color(0.57f, 0.75f, 0.96f);
                 default: return new Color(0.60f, 0.87f, 0.64f);
             }
         }
@@ -530,7 +627,8 @@ namespace PillarsAbove
             GUILayout.Label(status);
             if (season == Season.Surge)
             {
-                GUILayout.Label($"Surge {stormStep}/{StormSteps}   ·   Protected cells left {surgeWater}   ·   Ruins {ruins.Count}");
+                GUILayout.Label($"Surge {stormStep}/{StormSteps}   ·   Reserves {surgeWater}   ·   Ruins {ruins.Count}");
+                if (divertedCells > 0) GUILayout.Label($"Runnels protected {divertedCells} low cells.");
                 var progress = GUILayoutUtility.GetRect(0f, 5f, GUILayout.ExpandWidth(true));
                 FillRect(progress, new Color(0.20f, 0.28f, 0.34f));
                 progress.width *= (stormStep + 1f - Mathf.Clamp01(untilTick / SurgeStepSeconds)) / StormSteps;
@@ -549,7 +647,8 @@ namespace PillarsAbove
             }
             else
             {
-                GUILayout.Label($"{NextSurgeSide} surge   ·   +{NextSurgeLevel - grid.WaterHeight:0.0} m   ·   {CountExposedCells(NextSurgeLevel)} low cells");
+                GUILayout.Label($"{NextSurgeSide} surge   ·   +{NextSurgeLevel - grid.WaterHeight:0.0} m   ·   {forecastExposedCells} low cells");
+                GUILayout.Label($"Water reserves {forecastReserves}   ·   Runnel cover {forecastRunnelProtection.Count}");
                 GUI.enabled = CountConnected(Role.Home) > 0;
                 if (GUILayout.Button("Start surge")) BeginSurge();
                 GUI.enabled = true;
@@ -557,13 +656,18 @@ namespace PillarsAbove
                 else if (canopy.Count > 0) GUILayout.Label($"{canopy.Count} canopy cells left to grow.");
             }
             if (GUILayout.Button(showingNetwork ? "Hide network" : "Show network and risks")) ToggleForecast();
-            if (showingNetwork) GUILayout.Label("Green connected   ·   Red isolated or ruined   ·   Amber low");
+            if (showingNetwork) GUILayout.Label("Green connected   ·   Red isolated or ruined\nAmber low   ·   Blue runnel or protected");
             GUILayout.EndArea();
 
             BeginPanel(ToolsRect);
             GUILayout.BeginHorizontal();
             for (var index = 0; index < Tools.Length; index++)
             {
+                if (Screen.width < 700 && index == 4)
+                {
+                    GUILayout.EndHorizontal();
+                    GUILayout.BeginHorizontal();
+                }
                 var before = GUI.backgroundColor;
                 if (index == selected) GUI.backgroundColor = new Color(0.72f, 0.9f, 0.71f);
                 if (GUILayout.Button($"{ToolNames[index]}  {Costs[index]}", GUILayout.Height(31f))) selected = index;
